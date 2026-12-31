@@ -4,6 +4,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
+from app.routers import site
 from app.security import BodySizeLimitMiddleware
 
 app = FastAPI(title="Halvora API")
@@ -17,6 +18,8 @@ app.add_middleware(
     allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Authorization", "Content-Type"],
 )
+
+app.include_router(site.router)
 
 
 @app.get("/healthz")

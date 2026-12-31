@@ -3,8 +3,8 @@
 A voice concierge called Aria for Halvora Hotels & Retreats, a **fictional**
 hotel group. This is a portfolio project built with FastAPI and React.
 
-**Status:** early development. The project skeleton is in place; the hotel
-pages, booking tools and voice agent are still to come.
+**Status:** early development. The website and its content API work; the
+booking tools and the voice agent are still to come.
 
 ## Tech stack
 
@@ -42,6 +42,18 @@ npm run dev
 ```
 
 Open http://localhost:5173.
+
+## Where the hotel facts live
+
+Every hotel, price, policy and FAQ is in `backend/app/data/hotel_data.py`. The
+website reads them through `/api/site/...`, so changing that one file changes
+the site.
+
+## Photos
+
+The photos show the real towns, not the fictional hotels. They come from
+Wikimedia Commons under open licences; the credits are in
+`frontend/src/photos.js` and in the website's footer.
 
 ## Tests
 
