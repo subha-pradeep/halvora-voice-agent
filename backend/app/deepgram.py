@@ -1,7 +1,8 @@
 """Aria's ears and voice: live speech-to-text and text-to-speech from Deepgram.
 
 Both use a WebSocket, so sound and words flow while people are still speaking.
-All audio is PCM16 mono: one 2-byte number for each sample.
+Our audio is PCM16 mono: one 2-byte number for each sample. Only the guest's
+voice is compressed, on its way to Deepgram.
 """
 
 import asyncio
@@ -17,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, Self
 from urllib.parse import urlencode
 
+import av
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
 
@@ -171,6 +173,50 @@ class PauseDetector:
         return False
 
 
+class Compressor:
+    """Makes the guest's voice more than 10 times smaller, with the Opus codec.
+
+    On a poor connection, plain sound (256 kbit/s) can arrive many seconds late.
+    """
+
+    FRAME_SAMPLES = MIC_SAMPLE_RATE * 20 // 1000  # 20 ms
+    FRAME_BYTES = FRAME_SAMPLES * 2
+    BITS_PER_SECOND = 24000
+
+    def __init__(self) -> None:
+        self.waiting = b""
+        self.codec = av.CodecContext.create("libopus", "w")
+        self.codec.sample_rate = MIC_SAMPLE_RATE
+        self.codec.layout = "mono"
+        self.codec.format = "s16"
+        self.codec.bit_rate = self.BITS_PER_SECOND
+        self.codec.options = {"application": "voip"}
+
+    def add(self, audio: bytes) -> list[bytes]:
+        """Returns the packets that are ready to send."""
+        self.waiting += audio
+        packets = []
+        while len(self.waiting) >= self.FRAME_BYTES:
+            packets += self._compress(self.waiting[: self.FRAME_BYTES])
+            self.waiting = self.waiting[self.FRAME_BYTES :]
+        return packets
+
+    def rest(self) -> list[bytes]:
+        """The end of the sound. Nothing can be added after this."""
+        packets = []
+        if self.waiting:
+            packets = self._compress(self.waiting.ljust(self.FRAME_BYTES, b"\0"))
+            self.waiting = b""
+        return packets + [bytes(packet) for packet in self.codec.encode(None)]
+
+    def _compress(self, samples: bytes) -> list[bytes]:
+        frame = av.AudioFrame("s16", "mono", self.FRAME_SAMPLES)
+        frame.sample_rate = MIC_SAMPLE_RATE
+        plane = frame.planes[0]
+        plane.update(samples.ljust(plane.buffer_size, b"\0"))
+        return [bytes(packet) for packet in self.codec.encode(frame)]
+
+
 class SpeechToText(Connection):
     path = "listen"
 
@@ -179,7 +225,7 @@ class SpeechToText(Connection):
         options = [
             ("model", settings.deepgram_stt_model),
             ("language", LANGUAGE),
-            ("encoding", "linear16"),
+            ("encoding", "opus"),
             ("sample_rate", MIC_SAMPLE_RATE),
             ("channels", 1),
             ("interim_results", "true"),
@@ -189,11 +235,13 @@ class SpeechToText(Connection):
             ("utterance_end_ms", BACKUP_SILENCE_MS),
         ]
         super().__init__(options + [("keyterm", name) for name in NAMES])
+        self.compressor = Compressor()
         self.pause = PauseDetector(pause_ms)
         self.quiet = asyncio.Event()  # nobody is talking, and no words are on their way
         self.quiet.set()
         self.last_sent = 0.0
         self.seconds_sent = 0.0
+        self.seconds_heard = 0.0  # how much of it Deepgram has reported on
         self.keep_alive_task: asyncio.Task[None] | None = None
 
     async def __aenter__(self) -> Self:
@@ -206,10 +254,18 @@ class SpeechToText(Connection):
         self.keep_alive_task.cancel()
         await super().__aexit__(*error)
 
+    @property
+    def seconds_behind(self) -> float:
+        """How far Deepgram is behind the guest. Up to 2.5 is normal, because
+        it only reports about once a second, even when nobody is talking.
+        """
+        return self.seconds_sent - self.seconds_heard
+
     async def send(self, audio: bytes) -> None:
         self.last_sent = time.monotonic()
         self.seconds_sent += len(audio) / 2 / MIC_SAMPLE_RATE
-        await self._send(audio)
+        for packet in self.compressor.add(audio):
+            await self._send(packet)
         stopped = self.pause.add(audio)
         if self.pause.talking:
             self.quiet.clear()
@@ -218,6 +274,8 @@ class SpeechToText(Connection):
 
     async def finish(self) -> None:
         """No more sound is coming. events() ends after the last words."""
+        for packet in self.compressor.rest():
+            await self._send(packet)
         await self._send({"type": "CloseStream"})
 
     async def _keep_alive(self) -> None:
@@ -244,6 +302,8 @@ class SpeechToText(Connection):
 
             turn_ended = message["type"] == "UtteranceEnd"
             if message["type"] == "Results":
+                heard = message["start"] + message["duration"]
+                self.seconds_heard = max(self.seconds_heard, heard)
                 best = message["channel"]["alternatives"][0]
                 text = best["transcript"].strip()
                 if text and message["is_final"]:

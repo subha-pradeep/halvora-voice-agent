@@ -2,7 +2,14 @@ import { useEffect, useReducer, useRef } from "react"
 
 import { Call } from "@/audio/call"
 
-const START = { status: "idle", activity: null, entries: [], error: null }
+const START = {
+  status: "idle",
+  activity: null,
+  entries: [],
+  error: null,
+  slow: false, // the guest's words reach Aria late
+  unheard: null, // { name } of a microphone that has not picked up a voice
+}
 
 function add(state, entry) {
   return [...state.entries, { id: state.entries.length, ...entry }]
@@ -58,6 +65,11 @@ function reducer(state, event) {
             : state.entries,
       }
 
+    case "connection":
+      return { ...state, slow: event.slow }
+    case "microphone":
+      return { ...state, unheard: event.unheard }
+
     case "sound":
       return state.activity === "speaking" ? state : { ...state, activity: "speaking" }
     case "silence":
@@ -74,10 +86,12 @@ function reducer(state, event) {
         ...state,
         status: "idle",
         activity: null,
+        slow: false,
+        unheard: null,
         error: { code: event.code, message: event.message },
       }
     case "ended":
-      return { ...state, status: "idle", activity: null }
+      return { ...state, status: "idle", activity: null, slow: false, unheard: null }
     default:
       return state
   }

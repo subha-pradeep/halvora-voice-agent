@@ -2,9 +2,12 @@
 
 import asyncio
 import json
+import math
+from array import array
 from contextlib import asynccontextmanager
 from urllib.parse import parse_qs, urlsplit
 
+import av
 import pytest
 from pydantic import SecretStr
 from websockets.asyncio.server import serve
@@ -12,6 +15,7 @@ from websockets.asyncio.server import serve
 from app import deepgram
 from app.config import settings
 from app.deepgram import (
+    Compressor,
     DeepgramError,
     Final,
     Interim,
@@ -39,9 +43,11 @@ async def fake_deepgram(monkeypatch, handler):
         yield
 
 
-def results(text, is_final=False, speech_final=False):
+def results(text, is_final=False, speech_final=False, start=0.0, duration=0.0):
     return {
         "type": "Results",
+        "start": start,
+        "duration": duration,
         "is_final": is_final,
         "speech_final": speech_final,
         "channel": {"alternatives": [{"transcript": text}]},
@@ -143,6 +149,61 @@ def test_pieces_of_any_size_work():
     assert sum(pause.add(sound[i : i + 333]) for i in range(0, len(sound), 333)) == 1
 
 
+def loudness_after(packets):
+    """Unpacks compressed sound, and says how loud each part of it is."""
+    decoder = av.CodecContext.create("libopus", "r")
+    decoder.sample_rate = 16000
+    decoder.layout = "mono"
+    resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
+    sound = b""
+    for packet in packets:
+        for frame in decoder.decode(av.Packet(packet)):
+            for part in resampler.resample(frame):
+                sound += bytes(part.planes[0])[: part.samples * 2]
+    samples = array("h", sound)
+    return [max(map(abs, samples[i : i + 320])) for i in range(0, len(samples) - 319, 320)]
+
+
+@pytest.mark.parametrize("piece", [640, 333, 5000])
+def test_sound_survives_being_compressed(piece):
+    voice = array("h", [round(3000 * math.sin(i / 8)) for i in range(320 * 25)]).tobytes()
+    sound = ROOM * 25 + voice + ROOM * 25
+    compressor = Compressor()
+    packets = []
+    for i in range(0, len(sound), piece):
+        packets += compressor.add(sound[i : i + piece])
+    packets += compressor.rest()
+
+    assert sum(map(len, packets)) < len(sound) / 5
+    parts = loudness_after(packets)
+    assert 73 <= len(parts) <= 77
+    assert max(parts[5:20]) < 500 < 1500 < min(parts[30:45])
+    assert max(parts[60:73]) < 500
+
+
+def test_the_last_words_are_not_cut_off():
+    compressor = Compressor()
+    assert compressor.add(VOICE[:600]) == []  # not enough for a packet yet
+    assert compressor.rest()
+
+
+async def test_we_know_how_far_behind_deepgram_is(monkeypatch):
+    async def handler(socket):
+        await socket.recv()
+        await socket.send(json.dumps(results("", start=1.0, duration=0.5)))
+        # A repeat about earlier sound doesn't mean that it fell behind
+        await socket.send(json.dumps(results("Goa", start=0.0, duration=1.0)))
+        async for _ in socket:
+            pass
+
+    async with fake_deepgram(monkeypatch, handler), SpeechToText(300) as ears:
+        assert ears.seconds_behind == 0
+        await ears.send(ROOM * 100)  # 2 seconds
+        assert ears.seconds_behind == pytest.approx(2)
+        assert await anext(ears.events()) == Interim("Goa")
+        assert ears.seconds_behind == pytest.approx(0.5)
+
+
 async def test_we_know_when_nobody_is_talking(monkeypatch):
     async def handler(socket):
         async for message in socket:
@@ -199,16 +260,21 @@ async def test_ears_send_the_right_options_and_sound(monkeypatch):
         seen["path"] = urlsplit(socket.request.path).path
         seen["options"] = parse_qs(urlsplit(socket.request.path).query)
         seen["key"] = socket.request.headers["Authorization"]
-        seen["messages"] = [await socket.recv(), await socket.recv()]
+        seen["messages"] = [await socket.recv()]
+        while seen["messages"][-1] != '{"type": "CloseStream"}':
+            seen["messages"].append(await socket.recv())
 
     async with fake_deepgram(monkeypatch, handler), SpeechToText(pause_ms=200) as ears:
-        await ears.send(b"\x01\x02")
+        await ears.send(VOICE[:300])  # less than a packet, but it must not be lost
         await ears.finish()
         assert [event async for event in ears.events()] == []
 
     assert (seen["path"], seen["key"]) == ("/v1/listen", "Token secret-key")
-    assert seen["messages"] == [b"\x01\x02", '{"type": "CloseStream"}']
+    *sound, last = seen["messages"]
+    assert last == '{"type": "CloseStream"}'
+    assert sound and all(isinstance(packet, bytes) for packet in sound)
     options = seen["options"]
+    assert options["encoding"] == ["opus"]
     assert (options["endpointing"], options["sample_rate"]) == (["200"], ["16000"])
     assert {"Halvora", "Udaipur", "Halvora Tea Hills"} <= set(options["keyterm"])
 
@@ -408,7 +474,7 @@ async def test_lost_connection_is_reported(monkeypatch):
             async for _ in ears.events():
                 pass
         with pytest.raises(DeepgramError, match="connection lost"):
-            await ears.send(b"\0\0")
+            await ears.send(ROOM)
 
 
 async def test_error_message_does_not_repeat_what_was_said(monkeypatch):
@@ -424,11 +490,12 @@ async def test_final_says_how_long_ago_the_guest_stopped(monkeypatch):
     message["channel"]["alternatives"][0]["words"] = [{"word": "hello", "start": 0.1, "end": 0.5}]
 
     async def handler(socket):
-        await socket.recv()
+        for _ in range(50):
+            await socket.recv()
         await socket.send(json.dumps(message))
 
     async with fake_deepgram(monkeypatch, handler), SpeechToText(300) as ears:
-        await ears.send(b"\0" * 32000)  # one second of sound
+        await ears.send(ROOM * 50)  # one second of sound
         [event] = [event async for event in ears.events()]
 
     assert event.ended_ms_ago == 500

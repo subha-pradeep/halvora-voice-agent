@@ -1,8 +1,10 @@
 import { saveMetric } from "@/api"
+import { MicCheck, microphoneName } from "@/audio/mic-check"
 import workletUrl from "@/audio/mic-worklet.js?url&no-inline"
 import { Player } from "@/audio/player"
 import { VoiceDetector } from "@/audio/vad"
 
+const FRAME_MS = 20 // how much sound the microphone sends at a time
 const BUFFER_SECONDS = { standard: 0.15, low: 0.04 }
 
 const MICROPHONE = {
@@ -46,7 +48,11 @@ export class Call {
     if (this.ended) return
 
     stream.getAudioTracks()[0].onended = () => this.fail("mic-missing")
-    const microphone = new AudioWorkletNode(this.micContext, "mic")
+    // Mixes both channels of a stereo microphone, in case only one has a voice
+    const microphone = new AudioWorkletNode(this.micContext, "mic", {
+      channelCount: 1,
+      channelCountMode: "explicit",
+    })
     microphone.port.onmessage = ({ data }) => this.sendSound(data)
     this.micContext.createMediaStreamSource(stream).connect(microphone)
     // It makes no sound, but some browsers only run what leads to the speaker
@@ -79,6 +85,8 @@ export class Call {
     } else if (message.type === "clear") {
       this.player.clear()
       this.waitingSince = null
+    } else if (message.type === "transcript_interim") {
+      this.tellMic(this.micCheck.heard())
     } else if (message.type === "transcript_final") {
       this.waitingSince = this.lastVoiceAt
       this.waitMs = null
@@ -92,14 +100,27 @@ export class Call {
   }
 
   sendSound(frame) {
-    if (this.voice.isVoice(new Int16Array(frame))) this.lastVoiceAt = performance.now()
+    const isVoice = this.voice.isVoice(new Int16Array(frame))
+    if (isVoice) this.lastVoiceAt = performance.now()
     // The player exists once the server is ready to listen
-    if (this.player && this.socket.readyState === WebSocket.OPEN) this.socket.send(frame)
+    if (!this.player || this.socket.readyState !== WebSocket.OPEN) return
+    this.socket.send(frame)
+    // While Aria speaks, the guest listens, and the microphone may hear her
+    if (this.greeted && !this.player.isPlaying) this.tellMic(this.micCheck.add(FRAME_MS, isVoice))
+  }
+
+  tellMic(unheard) {
+    if (unheard === undefined) return
+    const name = microphoneName(this.stream.getAudioTracks()[0].label)
+    this.onEvent({ type: "microphone", unheard: unheard ? { name } : null })
   }
 
   voice = new VoiceDetector()
+  micCheck = new MicCheck()
+  greeted = false // Aria has started to speak
 
   playSound(bytes) {
+    this.greeted = true
     const heardAt = this.player.play(bytes)
     this.onEvent({ type: "sound" })
     if (this.waitingSince) {

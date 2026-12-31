@@ -8,6 +8,10 @@ export class Player {
     this.nextStart = 0
   }
 
+  get isPlaying() {
+    return this.playing.size > 0
+  }
+
   // Returns the moment this piece can be heard, on the performance.now() clock
   play(bytes) {
     const { context } = this

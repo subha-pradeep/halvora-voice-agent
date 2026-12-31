@@ -39,6 +39,12 @@ MAX_SECONDS_AHEAD = 5
 # this time, so after it we can be sure that it was only noise.
 MAX_HOLD_SECONDS = 1
 
+# The guest is told that the connection is slow when their words reach Deepgram
+# this late. The message stays for a moment, so that it doesn't flicker.
+SLOW_SECONDS = 3
+SLOW_MESSAGE_SECONDS = 5
+CHECK_SECONDS = 0.5
+
 GREETING = "Hello, I'm Aria, from Halvora. How can I help you today?"
 FILLER = "Let me check that."
 APOLOGY = "Sorry, I'm having trouble answering right now. Please try again in a moment."
@@ -89,7 +95,10 @@ class CascadeSession:
                 self.session.remember(Turn(guest="(starts the conversation)", aria=GREETING))
                 await self.say(GREETING)
                 await self.run_until_first_ends(
-                    self.listen_to_browser(), self.listen_to_guest(), self.play_voice()
+                    self.listen_to_browser(),
+                    self.listen_to_guest(),
+                    self.play_voice(),
+                    self.watch_connection(),
                 )
         except ConversationEnded as ended:
             code = ended.code
@@ -124,7 +133,7 @@ class CascadeSession:
         except RuntimeError:  # the browser has already gone
             raise WebSocketDisconnect from None
 
-    # --- The three jobs -----------------------------------------------------
+    # --- The four jobs ------------------------------------------------------
 
     async def listen_to_browser(self) -> None:
         """Passes the microphone on to the ears."""
@@ -170,6 +179,18 @@ class CascadeSession:
             if not isinstance(event, Spoken):
                 await self.play(event)
         raise DeepgramError("the voice stopped")
+
+    async def watch_connection(self) -> None:
+        """Tells the browser when the guest's words arrive late, and when that is over."""
+        slow, slow_until = False, 0.0
+        while True:
+            await asyncio.sleep(CHECK_SECONDS)
+            now = time.monotonic()
+            if self.ears.seconds_behind > SLOW_SECONDS:
+                slow_until = now + SLOW_MESSAGE_SECONDS
+            if slow != (now < slow_until):
+                slow = not slow
+                await self.tell("connection", slow=slow)
 
     # --- Speaking and being interrupted -------------------------------------
 

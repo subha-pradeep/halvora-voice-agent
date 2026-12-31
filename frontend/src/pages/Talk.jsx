@@ -44,7 +44,20 @@ export default function Talk() {
   usePageTitle("Talk to Aria")
   const config = useApi("/api/config")
   const [mode, setMode] = useState("standard")
-  const { status, activity, entries, error, start, end } = useConversation()
+  const { status, activity, entries, error, slow, unheard, start, end } = useConversation()
+  const messages = useRef(null)
+
+  let warning = null
+  if (unheard) {
+    warning = `We can’t hear you yet. Speak up, or check that ${unheard.name ? `“${unheard.name}”` : "your microphone"} is switched on and is the one you want to use.`
+  } else if (slow) {
+    warning = "Your connection is slow, so your words reach Aria late. Please give her a moment."
+  }
+
+  // On a small screen, the messages can be below the part that is visible
+  useEffect(() => {
+    if (status !== "idle" || error) messages.current?.scrollIntoView({ block: "nearest" })
+  }, [status, error, warning])
 
   if (!config.data) return <PageStatus error={config.error} retry={config.retry} />
 
@@ -101,14 +114,19 @@ export default function Talk() {
           {idle ? <MicIcon /> : <SquareIcon />}
           {idle ? "Start talking" : "End conversation"}
         </Button>
-        <p
-          role={error && idle ? "alert" : "status"}
-          className={cn("mt-4 max-w-md", error && idle ? "text-destructive" : "text-muted-foreground")}
-        >
-          {message}
-        </p>
+        <div ref={messages} className="max-w-md scroll-my-4 pt-4">
+          <p
+            role={error && idle ? "alert" : "status"}
+            className={error && idle ? "text-destructive" : "text-muted-foreground"}
+          >
+            {message}
+          </p>
+          <p role="status" className="mt-2 font-medium">
+            {warning}
+          </p>
+        </div>
 
-        <p className="mt-10 max-w-md text-sm text-muted-foreground">
+        <p className="mt-8 max-w-md text-sm text-muted-foreground">
           Halvora is fictional, so please use a made-up name and phone number. Deepgram turns your
           voice into text, and Google or Groq writes the answers. We don’t keep the sound or the
           conversation, only a booking or callback request you make, and how long each answer took.{" "}
@@ -118,7 +136,7 @@ export default function Talk() {
         </p>
       </section>
 
-      <section aria-label="Conversation" className="md:col-span-7">
+      <section aria-label="Conversation" className="md:sticky md:top-24 md:col-span-7 md:self-start">
         {entries.length > 0 ? <Transcript entries={entries} /> : <Ideas />}
       </section>
     </div>

@@ -16,7 +16,7 @@ is still to come.
 
 ## Run it locally
 
-You need Python 3.11 or newer and Node.js 22.22 or newer.
+You need Python 3.12 or newer and Node.js 22.22 or newer.
 
 **1. Settings** (optional for now, because the defaults work)
 
@@ -30,7 +30,7 @@ cp .env.example .env
 cd backend
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
-.venv/bin/uvicorn app.main:app --reload
+.venv/bin/uvicorn app.main:app --reload --reload-dir app
 ```
 
 - Health check: http://localhost:8000/healthz
@@ -107,6 +107,9 @@ cd backend
 .venv/bin/python speak.py
 ```
 
+- **Compressed:** the guest's voice goes to Deepgram as Opus, which needs less
+  than a tenth of the data. On a poor connection, plain sound came 8 seconds
+  late, and compressed sound less than 1.
 - **Hearing:** words arrive while the guest is still speaking, and a short
   pause ends their turn. The hotel names are sent along, so that they are
   spelled correctly.
@@ -126,6 +129,8 @@ in `frontend/src/audio/`.
 - **Limits:** 15 minutes for each conversation, 2 at once for each visitor and
   5 in all (`MAX_SESSIONS`). Only pages from `PUBLIC_BASE_URL` can connect.
 - **Latency:** the page measures from the guest's last sound to Aria's first.
+- **Warnings:** the page says so if the microphone hasn't picked up a voice, or
+  if the guest's words reach Deepgram more than 3 seconds late.
 
 What keeps the wait short:
 
@@ -148,8 +153,7 @@ What was said is never saved. Values that can't be true are refused.
 
 - **Typical wait** is the median, and **slow wait** is the 90th percentile.
 - Answers from the backup AI are marked, and can be shown separately.
-- A poor internet connection makes the waits longer, because live sound needs a
-  steady 256 kbit/s.
+- A poor internet connection makes the waits longer.
 
 To clear the measurements, put a long random value in `ADMIN_TOKEN` in `.env`
 (`openssl rand -hex 32` makes one), restart the backend and run this from the

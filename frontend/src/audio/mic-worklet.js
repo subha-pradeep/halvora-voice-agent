@@ -7,6 +7,9 @@
 const TARGET_RATE = 16000
 const FRAME_SAMPLES = 320
 
+// A microphone that delivers nothing counts as silent
+const SILENCE = new Float32Array(128)
+
 class MicProcessor extends AudioWorkletProcessor {
   constructor() {
     super()
@@ -20,7 +23,7 @@ class MicProcessor extends AudioWorkletProcessor {
   }
 
   process([input]) {
-    for (const sample of input[0] ?? []) {
+    for (const sample of input[0] ?? SILENCE) {
       this.sum += sample
       this.count += 1
       this.position += 1

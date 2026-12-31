@@ -61,6 +61,8 @@ class FakeSpeech:
 
 
 class FakeEars(FakeSpeech):
+    seconds_behind = 0
+
     def __init__(self, **options):
         super().__init__(**options)
         self.quiet = asyncio.Event()
@@ -516,6 +518,28 @@ def test_conversation_ends_when_the_time_is_up(monkeypatch):
     monkeypatch.setattr(cascade, "MAX_CONVERSATION_SECONDS", 0.05)
     with TestClient(app).websocket_connect("/ws/talk", headers=ORIGIN) as socket:
         assert error_of(socket) == "time_limit"
+
+
+def test_guest_is_told_when_the_connection_is_slow(aria, monkeypatch):
+    monkeypatch.setattr(cascade, "CHECK_SECONDS", 0.01)
+    monkeypatch.setattr(cascade, "SLOW_MESSAGE_SECONDS", 0.2)
+    monkeypatch.setattr(FakeEars, "seconds_behind", 2.9)
+    with TestClient(app).websocket_connect("/ws/talk", headers=ORIGIN) as socket:
+        socket.send_json({"type": "start"})
+        call = Call(socket)
+        call.until_sound(GREETING)
+        time.sleep(0.1)
+        socket.send_bytes(b"interim:Hi")
+        assert "connection" not in [m["type"] for m in call.until("transcript_interim")]
+
+        monkeypatch.setattr(FakeEars, "seconds_behind", 3.1)
+        started = time.monotonic()
+        assert call.until("connection") == [{"type": "connection", "slow": True}]
+
+        time.sleep(0.1)
+        monkeypatch.setattr(FakeEars, "seconds_behind", 0.4)
+        assert call.until("connection") == [{"type": "connection", "slow": False}]
+        assert time.monotonic() - started >= 0.29  # it didn't flicker
 
 
 def test_guest_is_told_when_speech_breaks(call):
