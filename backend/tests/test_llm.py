@@ -1,5 +1,6 @@
 """The real SDKs, answered by a fake server instead of the internet."""
 
+import asyncio
 import json
 
 import httpx2
@@ -7,6 +8,7 @@ import pytest
 from google import genai
 from google.genai import types
 
+from app import llm as llm_module
 from app.config import Settings
 from app.llm import (
     UNSIGNED_CALL,
@@ -156,6 +158,40 @@ async def test_lost_connection_is_an_llm_error(make):
 
     with pytest.raises(LLMError):
         await collect(llm)
+
+
+@pytest.mark.parametrize(("keep_open", "connections"), [(60, 1), (0.05, 2)])
+async def test_the_connection_stays_open_between_answers(monkeypatch, keep_open, connections):
+    monkeypatch.setattr(llm_module, "KEEP_OPEN_SECONDS", keep_open)
+    opened = 0
+
+    async def serve(reader, writer):
+        nonlocal opened
+        opened += 1
+        while head := await reader.readuntil(b"\r\n\r\n"):
+            length = next(
+                int(line.split(b":")[1])
+                for line in head.lower().split(b"\r\n")
+                if line.startswith(b"content-length:")
+            )
+            await reader.readexactly(length)
+            body = b'data: {"choices": [{"index": 0, "delta": {"content": "Hi"}}]}\n\ndata: [DONE]\n\n'
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                b"Content-Length: %d\r\n\r\n%s" % (len(body), body)
+            )
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    model = llm_module.OpenAICompatibleLLM("groq", "key", "model", f"http://127.0.0.1:{port}")
+    try:
+        for _ in range(2):
+            assert await collect(model) == ["Hi"]
+            await asyncio.sleep(0.1)
+    finally:
+        await model.client.close()
+        server.close()
+    assert opened == connections
 
 
 async def test_unusual_hyphens_become_plain():

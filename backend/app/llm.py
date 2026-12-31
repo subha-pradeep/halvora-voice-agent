@@ -14,12 +14,16 @@ import httpx2
 from google import genai
 from google.genai import errors as gemini_errors
 from google.genai import types
-from openai import AsyncOpenAI, OpenAIError
+from openai import AsyncOpenAI, DefaultAsyncHttpxClient, OpenAIError
 
 from app.config import Settings, settings
 from app.tools import tool_schemas
 
 GROQ_URL = "https://api.groq.com/openai/v1"
+
+# How long an unused connection stays open. The normal 5 seconds is often over
+# before the guest asks the next thing, and a new connection takes up to a second.
+KEEP_OPEN_SECONDS = 60
 
 # Gemini signs its own tool calls and refuses unsigned ones. This value, from
 # Google's documentation, is for calls that another model made.
@@ -170,7 +174,13 @@ class OpenAICompatibleLLM:
         self.provider = provider
         self.model = model
         self.options = options or {}
-        self.client = AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=0)
+        limits = httpx2.Limits(keepalive_expiry=KEEP_OPEN_SECONDS)
+        self.client = AsyncOpenAI(
+            api_key=api_key,
+            base_url=base_url,
+            max_retries=0,
+            http_client=DefaultAsyncHttpxClient(limits=limits),
+        )
 
     def _messages(self, prompt: Prompt) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = [
