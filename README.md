@@ -5,9 +5,9 @@ hotel group. This is a portfolio project built with FastAPI and React.
 
 [![CI](https://github.com/subha-pradeep/halvora-voice-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/subha-pradeep/halvora-voice-agent/actions/workflows/ci.yml)
 
-**Status:** early development. The website works, you can chat with Aria
-in text, and she can hear and speak; talking to her in the browser is still to
-come.
+**Status:** early development. You can talk to Aria in the browser, and
+she can book and cancel rooms. Faster answers, a latency dashboard and a live
+site are still to come.
 
 ## Tech stack
 
@@ -112,6 +112,20 @@ cd backend
   spelled correctly.
 - **Speaking:** one connection stays open for the whole conversation. When the
   guest interrupts, the rest of the old sentence is thrown away.
+
+## Talking to Aria
+
+With all keys in `.env` and both servers running, open
+http://localhost:5173/talk. The browser and the server share one WebSocket,
+`/ws/talk`, which carries the sound both ways while everyone is still talking.
+The server side is in `backend/app/pipelines/cascade.py`, and the browser side
+in `frontend/src/audio/`.
+
+- **Interrupting:** real words stop Aria at once, but a cough doesn't. A
+  booking that is being saved is still finished and remembered.
+- **Limits:** 15 minutes for each conversation, 2 at once for each visitor and
+  5 in all (`MAX_SESSIONS`). Only pages from `PUBLIC_BASE_URL` can connect.
+- **Latency:** the page measures from the guest's last sound to Aria's first.
 
 ## Photos
 

@@ -2,7 +2,9 @@
 
 import math
 import time
-from collections import deque
+from collections import Counter, deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 from fastapi import HTTPException, Request
 from starlette.responses import JSONResponse
@@ -53,6 +55,27 @@ class RateLimiter:
         self.next_cleanup = now + self.seconds
         cutoff = now - self.seconds
         self.recent = {who: times for who, times in self.recent.items() if times[-1] > cutoff}
+
+
+class TalkSlots:
+    """Limits how many live conversations run at once, in all and per visitor."""
+
+    def __init__(self, per_visitor: int) -> None:
+        self.per_visitor = per_visitor
+        self.active: Counter[str] = Counter()
+
+    @contextmanager
+    def take(self, visitor: str, max_total: int) -> Iterator[bool]:
+        """Gives True if there is room, and frees the place at the end."""
+        if self.active.total() >= max_total or self.active[visitor] >= self.per_visitor:
+            yield False
+            return
+        self.active[visitor] += 1
+        try:
+            yield True
+        finally:
+            self.active[visitor] -= 1
+            self.active += Counter()  # drops visitors with none left
 
 
 class BodySizeLimitMiddleware:

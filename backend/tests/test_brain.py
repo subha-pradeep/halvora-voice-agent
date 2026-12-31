@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import date
 
 import pytest
@@ -92,7 +93,7 @@ def test_coming_months_have_the_right_year():
 
 
 def test_facts_stay_under_the_character_limit():
-    small = brain.Profile((), 0, snippets=4, snippet_chars=200, max_words=0, max_tokens=0)
+    small = replace(STANDARD, snippet_chars=200)
 
     assert len(brain.find_facts("room in Goa", small)) <= 200
 

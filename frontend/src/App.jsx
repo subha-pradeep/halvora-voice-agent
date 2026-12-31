@@ -10,6 +10,7 @@ import Home from "@/pages/Home"
 import Hotel from "@/pages/Hotel"
 import NotFound from "@/pages/NotFound"
 import Pricing from "@/pages/Pricing"
+import Talk from "@/pages/Talk"
 
 function Page() {
   const { pathname, hash } = useLocation()
@@ -56,6 +57,7 @@ function Page() {
           <Route path="/guide" element={<Guide />} />
           <Route path="/faq" element={<Faq />} />
           <Route path="/about" element={<About />} />
+          <Route path="/talk" element={<Talk />} />
           <Route path="*" element={<NotFound />} />
         </Routes>
       </main>

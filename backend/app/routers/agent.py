@@ -1,21 +1,28 @@
 """Endpoints for Aria, and for searching what she knows."""
 
+import asyncio
+import contextlib
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket
 from pydantic import BaseModel, StringConstraints
 
 from app import brain, kb
-from app.config import PROFILES
+from app.config import PROFILES, settings
 from app.llm import LLM, LLMError, get_llms
-from app.security import RateLimiter
-from app.sessions import SessionStore
+from app.pipelines.cascade import MAX_CONVERSATION_SECONDS, CascadeSession, read_message
+from app.security import RateLimiter, TalkSlots
+from app.sessions import ChatSession, SessionStore
 
 router = APIRouter(prefix="/api", tags=["agent"])
+live_router = APIRouter(prefix="/ws")
 
 search_limit = RateLimiter(max_requests=30, seconds=60)
 chat_limit = RateLimiter(max_requests=10, seconds=60)
 sessions = SessionStore()
+talk_slots = TalkSlots(per_visitor=2)
+
+START_SECONDS = 10  # how long we wait for the browser's "start"
 
 
 class SearchResult(BaseModel):
@@ -90,3 +97,76 @@ async def chat(
         model=finished.model,
         fallback_used=finished.fallback_used,
     )
+
+
+# --- Live conversations -----------------------------------------------------
+
+
+class Mode(BaseModel):
+    id: str
+    name: str
+    description: str
+    enabled: bool
+
+
+class PublicConfig(BaseModel):
+    modes: list[Mode]
+    max_minutes: int
+
+
+@router.get("/config")
+async def get_config(llms: Annotated[dict[str, LLM], Depends(get_llms)]) -> PublicConfig:
+    """What the website needs to know. Never contains keys."""
+    enabled = bool(llms) and bool(settings.deepgram_api_key.get_secret_value())
+    return PublicConfig(
+        modes=[
+            Mode(
+                id="standard",
+                name="Standard",
+                description="Waits a little longer before answering, with fuller answers.",
+                enabled=enabled,
+            ),
+            Mode(
+                id="low",
+                name="Low latency",
+                description="Answers sooner, in fewer words.",
+                enabled=enabled,
+            ),
+        ],
+        max_minutes=MAX_CONVERSATION_SECONDS // 60,
+    )
+
+
+@live_router.websocket("/talk")
+async def talk(
+    browser: WebSocket,
+    llms: Annotated[dict[str, LLM], Depends(get_llms)],
+    profile: Literal["standard", "low"] = "standard",
+) -> None:
+    # CORS doesn't cover WebSockets, so we check for ourselves that the
+    # connection comes from a page of our own website.
+    if browser.headers.get("origin") != settings.public_base_url:
+        await browser.close()
+        return
+    await browser.accept()
+
+    visitor = browser.client.host if browser.client else "unknown"
+    with talk_slots.take(visitor, settings.max_sessions) as free:
+        if not free:
+            message = "Aria is talking to other guests. Please try again in a few minutes."
+            await browser.send_json({"type": "error", "code": "busy", "message": message})
+        elif await browser_started(browser):
+            session = ChatSession(ip=visitor)
+            await CascadeSession(browser, PROFILES[profile], llms, session).run()
+    with contextlib.suppress(RuntimeError):  # the browser may have closed it already
+        await browser.close()
+
+
+async def browser_started(browser: WebSocket) -> bool:
+    """Waits for the browser to say that its microphone and speaker are ready."""
+    try:
+        async with asyncio.timeout(START_SECONDS):
+            message = await browser.receive()
+    except TimeoutError:
+        return False
+    return read_message(message.get("text")).get("type") == "start"

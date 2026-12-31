@@ -44,6 +44,16 @@ class ChatSession:
         self.history.append(turn)
         del self.history[:-MAX_HISTORY_TURNS]
 
+    def interrupted(self) -> None:
+        """The guest spoke before Aria had finished."""
+        if self.history:
+            last = self.history[-1]
+            last.aria = f"{last.aria.strip()} (interrupted here)".strip()
+        # The guest may not have heard the fee, so it has to be quoted again
+        pending = self.pending_cancellation
+        if pending and pending.turn == self.turn:
+            self.pending_cancellation = None
+
     @property
     def lookups_blocked(self) -> bool:
         return self.failed_lookups >= MAX_FAILED_LOOKUPS

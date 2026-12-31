@@ -33,8 +33,8 @@ export default function Home() {
             <Button asChild className="h-12 px-6 text-base">
               <Link to="/#hotels">See the four hotels</Link>
             </Button>
-            <Link to="/pricing" className="text-link py-2">
-              Prices and seasons
+            <Link to="/talk" className="text-link py-2">
+              Talk to Aria, our concierge
             </Link>
           </div>
         </div>

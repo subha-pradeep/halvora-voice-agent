@@ -263,3 +263,18 @@ async def test_error_message_does_not_repeat_what_was_said(monkeypatch):
     with pytest.raises(DeepgramError) as caught:
         await hear(monkeypatch, error)
     assert str(caught.value) == "error DATA-0000"
+
+
+async def test_final_says_how_long_ago_the_guest_stopped(monkeypatch):
+    message = results("Hello", is_final=True, speech_final=True)
+    message["channel"]["alternatives"][0]["words"] = [{"word": "hello", "start": 0.1, "end": 0.5}]
+
+    async def handler(socket):
+        await socket.recv()
+        await socket.send(json.dumps(message))
+
+    async with fake_deepgram(monkeypatch, handler), SpeechToText(300) as ears:
+        await ears.send(b"\0" * 32000)  # one second of sound
+        [event] = [event async for event in ears.events()]
+
+    assert event.ended_ms_ago == 500

@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 from collections.abc import AsyncIterator, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass
@@ -128,6 +129,32 @@ def user_prompt(session: ChatSession, message: str, profile: Profile) -> str:
     return "\n\n".join(sections)
 
 
+# --- Cutting the answer into sentences --------------------------------------
+
+
+class SentenceSplitter:
+    """Collects streamed text, and gives back each sentence once it is complete."""
+
+    # The end of a sentence, except after short forms such as "Mr." and "a.m."
+    END = re.compile(r"(?<!\bMr)(?<!\bMrs)(?<!\bMs)(?<!\bDr)(?<!\bSt)(?<!\b[ap]\.m)[.!?]+[\"')”’]*\s+|\n+")
+
+    def __init__(self) -> None:
+        self.waiting = ""
+
+    def add(self, text: str) -> list[str]:
+        self.waiting += text
+        sentences = []
+        while match := self.END.search(self.waiting):
+            sentences.append(self.waiting[: match.end()].strip())
+            self.waiting = self.waiting[match.end() :]
+        return [sentence for sentence in sentences if sentence]
+
+    def rest(self) -> str:
+        """Whatever is left at the end of the answer."""
+        rest, self.waiting = self.waiting.strip(), ""
+        return rest
+
+
 # --- Answering --------------------------------------------------------------
 
 
@@ -179,6 +206,21 @@ def what_was_done(used: list[ToolUsed]) -> str | None:
     return None
 
 
+async def run_and_remember(
+    call: ToolCall, session: ChatSession, turn: Turn
+) -> dict[str, Any]:
+    """Runs a tool to the end, even if the guest interrupts.
+
+    A booking that has started can't be stopped halfway. Without the note,
+    Aria would forget it, and might book the same room twice.
+    """
+    task = asyncio.create_task(run_tool(call.name, call.arguments, session))
+    try:
+        return await asyncio.shield(task)
+    finally:
+        turn.tool_notes.append(tool_note(call.name, await task))
+
+
 async def respond(
     session: ChatSession, message: str, profile: Profile, llms: Mapping[str, LLM]
 ) -> AsyncIterator[Event]:
@@ -221,10 +263,9 @@ async def respond(
 
             results = []
             for call in calls:
-                result = await run_tool(call.name, call.arguments, session)
+                result = await run_and_remember(call, session, turn)
                 results.append(result)
                 used.append(ToolUsed(call.name, result))
-                turn.tool_notes.append(tool_note(call.name, result))
                 yield used[-1]
             rounds.append(ToolRound(said, calls, results))
             # Stay with the provider that is working

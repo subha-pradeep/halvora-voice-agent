@@ -35,6 +35,9 @@ class Settings(BaseSettings):
     deepgram_stt_model: str = "nova-3"
     deepgram_tts_voice: str = "aura-2-thalia-en"
 
+    # How many people can talk to Aria at the same time
+    max_sessions: int = 5
+
     @field_validator("public_base_url")
     @classmethod
     def remove_trailing_slash(cls, value: str) -> str:
@@ -65,6 +68,8 @@ class Profile:
     snippet_chars: int
     max_words: int
     max_tokens: int  # a safety net, because reasoning can count towards it
+    pause_ms: int  # the silence that ends the guest's turn
+    voice_sample_rate: int
 
 
 PROFILES = {
@@ -75,6 +80,8 @@ PROFILES = {
         snippet_chars=2400,
         max_words=60,
         max_tokens=600,
+        pause_ms=500,
+        voice_sample_rate=24000,
     ),
     "low": Profile(
         providers=("groq", "gemini", "openai"),
@@ -83,5 +90,7 @@ PROFILES = {
         snippet_chars=1100,
         max_words=35,
         max_tokens=300,
+        pause_ms=200,
+        voice_sample_rate=16000,
     ),
 }

@@ -33,6 +33,7 @@ app.add_middleware(
 
 app.include_router(site.router)
 app.include_router(agent.router)
+app.include_router(agent.live_router)
 
 
 @app.get("/healthz")

@@ -11,7 +11,7 @@ import logging
 import re
 import time
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Self
 from urllib.parse import urlencode
 
@@ -116,6 +116,7 @@ class Final:
     """What the guest said, now that they have stopped."""
 
     text: str
+    ended_ms_ago: int = field(default=0, compare=False)  # since their last word
 
 
 class SpeechToText(Connection):
@@ -137,6 +138,7 @@ class SpeechToText(Connection):
         ]
         super().__init__(options + [("keyterm", name) for name in NAMES])
         self.last_sent = 0.0
+        self.seconds_sent = 0.0
         self.keep_alive_task: asyncio.Task[None] | None = None
 
     async def __aenter__(self) -> Self:
@@ -151,6 +153,7 @@ class SpeechToText(Connection):
 
     async def send(self, audio: bytes) -> None:
         self.last_sent = time.monotonic()
+        self.seconds_sent += len(audio) / 2 / MIC_SAMPLE_RATE
         await self._send(audio)
 
     async def finish(self) -> None:
@@ -167,6 +170,12 @@ class SpeechToText(Connection):
     async def events(self) -> AsyncIterator[SpeechStarted | Interim | Final]:
         """A long sentence is settled in parts, so we collect them until a pause."""
         settled: list[str] = []
+        last_word_end = 0.0  # in seconds from the start of the sound
+
+        def final() -> Final:
+            silence = max(0.0, self.seconds_sent - last_word_end)
+            return Final(" ".join(settled), round(silence * 1000))
+
         async for message in self._receive():
             if message["type"] == "SpeechStarted":
                 yield SpeechStarted()
@@ -174,18 +183,21 @@ class SpeechToText(Connection):
 
             turn_ended = message["type"] == "UtteranceEnd"
             if message["type"] == "Results":
-                text = message["channel"]["alternatives"][0]["transcript"].strip()
+                best = message["channel"]["alternatives"][0]
+                text = best["transcript"].strip()
                 if text and message["is_final"]:
                     settled.append(text)
+                    if words := best.get("words"):
+                        last_word_end = words[-1]["end"]
                 elif text:
                     yield Interim(" ".join([*settled, text]))
                 turn_ended = message["speech_final"]
 
             if turn_ended and settled:
-                yield Final(" ".join(settled))
+                yield final()
                 settled = []
         if settled:
-            yield Final(" ".join(settled))
+            yield final()
 
 
 # --- Voice ------------------------------------------------------------------

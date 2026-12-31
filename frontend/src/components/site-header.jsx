@@ -10,6 +10,7 @@ const LINKS = [
   { to: "/guide", label: "Local guide" },
   { to: "/faq", label: "Questions" },
   { to: "/about", label: "About" },
+  { to: "/talk", label: "Talk to Aria" },
 ]
 
 function linkStyle({ isActive }) {
