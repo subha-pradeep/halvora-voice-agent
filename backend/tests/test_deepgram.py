@@ -15,6 +15,8 @@ from app.deepgram import (
     DeepgramError,
     Final,
     Interim,
+    PauseDetector,
+    PhraseCache,
     SpeechStarted,
     SpeechToText,
     Spoken,
@@ -97,6 +99,95 @@ async def test_silence_is_not_a_turn(monkeypatch):
     assert await hear(monkeypatch, nothing, results(""), {"type": "UtteranceEnd"}) == []
 
 
+async def test_the_turn_ends_when_we_asked_for_it(monkeypatch):
+    asked = results("Hello", is_final=True) | {"from_finalize": True}
+
+    assert await hear(monkeypatch, asked, results("Thanks", is_final=True)) == [
+        Final("Hello"),
+        Final("Thanks"),
+    ]
+
+
+async def test_a_guess_that_was_nothing_is_reported(monkeypatch):
+    nothing = results("", is_final=True, speech_final=True)
+
+    assert await hear(monkeypatch, results("uh"), nothing, nothing) == [Interim("uh"), Final("")]
+
+
+# 20 ms of sound: a quiet room, a noisy room and a voice
+ROOM, NOISY, VOICE = (b"".join([n.to_bytes(2, "little", signed=True) for n in (v, -v)] * 160) for v in (20, 200, 3000))
+
+
+@pytest.mark.parametrize("room", [ROOM, NOISY])
+def test_a_pause_is_noticed_once(room):
+    pause = PauseDetector(pause_ms=200)
+    for _ in range(100):
+        assert not pause.add(room)
+    for _ in range(20):
+        assert not pause.add(VOICE)
+
+    assert [pause.add(room) for _ in range(30)].index(True) == 9
+    assert not any(pause.add(room) for _ in range(30))
+
+
+def test_a_short_breath_is_not_a_pause():
+    pause = PauseDetector(pause_ms=200)
+
+    assert not any(pause.add(sound) for sound in ([VOICE] * 5 + [ROOM] * 9) * 4)
+
+
+def test_pieces_of_any_size_work():
+    sound = VOICE * 10 + ROOM * 10
+    pause = PauseDetector(pause_ms=200)
+
+    assert sum(pause.add(sound[i : i + 333]) for i in range(0, len(sound), 333)) == 1
+
+
+async def test_we_know_when_nobody_is_talking(monkeypatch):
+    async def handler(socket):
+        async for message in socket:
+            if message == '{"type": "Finalize"}':
+                await socket.send(json.dumps(results("") | {"from_finalize": True}))
+
+    async with fake_deepgram(monkeypatch, handler), SpeechToText(pause_ms=200) as ears:
+        listening = asyncio.create_task(anext(ears.events(), None))
+        assert ears.quiet.is_set()
+        await ears.send(VOICE)
+        assert not ears.quiet.is_set()
+        await ears.send(ROOM * 10)
+        assert not ears.quiet.is_set()  # their words may still be on the way
+        await ears.quiet.wait()
+        listening.cancel()
+
+
+async def test_an_earlier_turn_does_not_make_it_quiet(monkeypatch):
+    async def handler(socket):
+        await socket.recv()
+        await socket.send(json.dumps(results("Sorry.", is_final=True, speech_final=True)))
+
+    async with fake_deepgram(monkeypatch, handler), SpeechToText(pause_ms=200) as ears:
+        await ears.send(VOICE)  # they are already talking again
+        assert await anext(ears.events()) == Final("Sorry.")
+        assert not ears.quiet.is_set()
+
+
+async def test_deepgram_is_asked_to_finish_after_a_pause(monkeypatch):
+    received = []
+
+    async def handler(socket):
+        async for message in socket:
+            received.append(message)
+
+    async with fake_deepgram(monkeypatch, handler), SpeechToText(pause_ms=200) as ears:
+        for sound in [VOICE] * 5 + [ROOM] * 20:
+            await ears.send(sound)
+        await ears.finish()
+        await asyncio.sleep(0.05)
+
+    assert received.index('{"type": "Finalize"}') == 15
+    assert received.count('{"type": "Finalize"}') == 1
+
+
 async def test_words_are_not_lost_when_the_sound_ends(monkeypatch):
     assert await hear(monkeypatch, results("Goodbye", is_final=True)) == [Final("Goodbye")]
 
@@ -177,6 +268,69 @@ async def test_sentences_become_sound_on_one_connection(monkeypatch):
 
         await voice.speak("Your code is HLV-7K2MQ")
         assert await until_spoken(voice) == b"Your code is H, L, V, 7, K, 2, M, Q"
+
+
+async def test_a_long_answer_needs_few_flushes(monkeypatch):
+    log = []
+    async with fake_deepgram(monkeypatch, fake_voice(log)), TextToSpeech(16000) as voice:
+        for word in ("One.", "Two.", "Three.", "Four."):
+            await voice.speak(word)
+        assert await until_spoken(voice) == b"One.Two.Three.Four."
+
+    assert [message["type"] for message in log] == ["Speak", "Flush", "Speak", "Speak", "Speak", "Flush"]
+
+
+async def test_aria_is_not_silent_after_too_many_flushes(monkeypatch):
+    monkeypatch.setattr(deepgram, "RETRY_SECONDS", 0.01)
+
+    async def handler(socket):
+        for reply in (['{"type": "Warning"}'], [b"Hello.", '{"type": "Flushed"}']):
+            while json.loads(await socket.recv())["type"] != "Flush":
+                pass
+            for message in reply:
+                await socket.send(message)
+
+    async with fake_deepgram(monkeypatch, handler), TextToSpeech(16000) as voice:
+        await voice.speak("Hello.")
+        assert await until_spoken(voice) == b"Hello."
+
+
+async def test_phrases_are_made_once(monkeypatch):
+    log = []
+    phrases = PhraseCache("Hello.", "One moment.")
+    assert phrases.get("Hello.", 16000) is None
+
+    async with fake_deepgram(monkeypatch, fake_voice(log)):
+        await asyncio.gather(phrases.prepare(16000), phrases.prepare(16000))
+        await phrases.prepare(16000)
+
+    assert phrases.get("Hello.", 16000) == b"Hello."
+    assert phrases.get("One moment.", 16000) == b"One moment."
+    assert phrases.get("Hello.", 24000) is None
+    assert [message["type"] for message in log] == ["Speak", "Flush"] * 2
+
+
+async def test_phrases_may_fail_and_be_tried_again(monkeypatch):
+    phrases = PhraseCache("Hello.")
+    await phrases.prepare(16000)  # nothing is listening
+    assert phrases.get("Hello.", 16000) is None
+
+    async with fake_deepgram(monkeypatch, fake_voice()):
+        await phrases.prepare(16000)
+    assert phrases.get("Hello.", 16000) == b"Hello."
+
+
+async def test_nothing_waits_after_an_interruption(monkeypatch):
+    log = []
+    async with fake_deepgram(monkeypatch, fake_voice(log)), TextToSpeech(16000) as voice:
+        await voice.speak("One.")
+        await voice.speak("Two.")
+        await voice.clear()
+        assert not voice.unspoken and not voice.buffered
+        await voice.speak("Three.")
+        await asyncio.sleep(0.05)
+
+    assert [message["type"] for message in log][-3:] == ["Clear", "Speak", "Flush"]
 
 
 async def test_interrupted_sound_is_never_heard(monkeypatch):

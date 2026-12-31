@@ -54,6 +54,19 @@ class ChatSession:
         if pending and pending.turn == self.turn:
             self.pending_cancellation = None
 
+    def take_back(self, turn_before: int) -> bool:
+        """The guest was only pausing, and Aria hasn't made a sound yet.
+
+        Forgets the half turn, so that the whole sentence can be answered.
+        Not if a tool was used, because that has really happened.
+        """
+        if self.turn == turn_before:  # she hadn't even started
+            return True
+        if self.history[-1].tool_notes:
+            return False
+        self.history.pop()
+        return True
+
     @property
     def lookups_blocked(self) -> bool:
         return self.failed_lookups >= MAX_FAILED_LOOKUPS

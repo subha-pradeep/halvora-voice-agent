@@ -15,7 +15,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from app import brain, tools
 from app.config import PROFILES, settings
-from app.deepgram import DeepgramError, Final, Interim, SpeechStarted, Spoken
+from app.deepgram import DeepgramError, Final, Interim, PhraseCache, SpeechStarted, Spoken
 from app.llm import LLMError, ToolCall, get_llms
 from app.main import app
 from app.pipelines import cascade
@@ -61,6 +61,11 @@ class FakeSpeech:
 
 
 class FakeEars(FakeSpeech):
+    def __init__(self, **options):
+        super().__init__(**options)
+        self.quiet = asyncio.Event()
+        self.quiet.set()
+
     async def send(self, sound):
         kind, _, text = sound.decode().partition(":")
         self.queue.put_nowait(
@@ -68,24 +73,35 @@ class FakeEars(FakeSpeech):
                 "started": SpeechStarted(),
                 "interim": Interim(text),
                 "final": Final(text, ended_ms_ago=300),
+                # The turn has ended, but the guest is already talking again
+                "half": Final(text, ended_ms_ago=0),
                 "broken": DeepgramError("connection lost"),
             }[kind]
         )
 
+    async def events(self):
+        async for event in super().events():
+            if isinstance(event, Final):
+                self.quiet.set() if event.ended_ms_ago else self.quiet.clear()
+            yield event
+
 
 class FakeVoice(FakeSpeech):
-    unspoken = 0
+    unspoken = False
+    waiting = 0
     clears = 0
 
     async def speak(self, text):
-        self.unspoken += 1
+        self.unspoken = True
+        self.waiting += 1
         self.queue.put_nowait(text.encode())
 
     async def events(self):
         async for sound in super().events():
             yield sound
-            self.unspoken -= 1
-            if self.unspoken == 0:
+            self.waiting -= 1
+            if self.waiting == 0:
+                self.unspoken = False
                 yield Spoken()
 
     async def clear(self):
@@ -97,6 +113,7 @@ def fake_speech(monkeypatch):
     monkeypatch.setattr(cascade, "SpeechToText", FakeEars)
     monkeypatch.setattr(cascade, "TextToSpeech", FakeVoice)
     monkeypatch.setattr(FakeVoice, "clears", 0)
+    monkeypatch.setattr(cascade, "phrases", PhraseCache(GREETING, FILLER, APOLOGY))
     monkeypatch.setattr(agent, "talk_slots", TalkSlots(per_visitor=2))
 
 
@@ -294,6 +311,119 @@ def test_a_fee_that_was_cut_off_must_be_quoted_again(clock):
     assert session.pending_cancellation is None
 
 
+def wait_until(condition):
+    for _ in range(200):
+        if condition():
+            return
+        time.sleep(0.01)
+    raise AssertionError("it never happened")
+
+
+def test_a_pause_in_the_middle_of_a_sentence(aria, call):
+    llm = aria(["SILENCE"], ["Two nights in Goa."], ["You're welcome."])
+    call.say("I'd like a room in Goa.")
+    wait_until(lambda: llm.prompts)
+    call.say("For two nights.")
+    call.until_sound("Two nights in Goa.")
+
+    user = llm.prompts[1].user
+    assert "The guest now says: I'd like a room in Goa. For two nights." in user
+    assert "Guest: I'd like" not in user
+
+    call.say("Thank you.")
+    call.until_sound("You're welcome.")
+    assert "The guest now says: Thank you." in llm.prompts[2].user
+
+
+def test_aria_does_not_start_while_the_guest_is_talking(aria, call):
+    llm = aria(["No problem."], ["No pets there."])
+    call.socket.send_bytes(b"half:Sorry.")
+    wait_until(lambda: llm.prompts)
+    time.sleep(0.05)
+    call.say("What about Mumbai?")
+    got = call.until_sound("No pets there.")
+
+    assert [m["text"] for m in got if m["type"] == "sound"] == ["No pets there."]
+    assert "The guest now says: Sorry. What about Mumbai?" in llm.prompts[1].user
+
+
+def test_noise_does_not_silence_aria(aria, call, monkeypatch):
+    monkeypatch.setattr(cascade, "MAX_HOLD_SECONDS", 0.05)
+    aria(["Goa has a pool."])
+    call.socket.send_bytes(b"half:Is there a pool?")
+
+    call.until_sound("Goa has a pool.")
+
+
+def test_the_question_is_not_lost_if_a_word_was_nothing(aria, call):
+    llm = aria(["SILENCE"], ["Yes, it does."])
+    call.say("Does Goa have a pool?")
+    wait_until(lambda: llm.prompts)
+    call.socket.send_bytes(b"interim:uh")
+    call.say("")
+    call.until_sound("Yes, it does.")
+
+    assert "The guest now says: Does Goa have a pool?" in llm.prompts[1].user
+
+
+def test_nothing_is_answered_if_nothing_was_said(aria, call):
+    llm = aria(["Yes."])
+    call.say("")
+    call.say("Is there a pool?")
+    call.until_sound("Yes.")
+
+    assert len(llm.prompts) == 1
+
+
+def test_a_turn_with_a_tool_is_never_taken_back():
+    session = ChatSession(turn=2, history=[Turn("Yes, book it", tool_notes=["used create_booking"])])
+
+    assert not session.take_back(turn_before=1)
+    assert len(session.history) == 1
+    assert session.take_back(turn_before=2)  # the next turn hadn't started
+    assert len(session.history) == 1
+
+
+# --- Ready-made phrases -----------------------------------------------------
+
+
+def test_ready_made_phrases_are_played_without_the_live_voice(aria, monkeypatch):
+    for text, sound in ((GREETING, b"ready greeting"), (FILLER, b"ready filler")):
+        cascade.phrases.sounds[text, 24000] = sound
+    spoken = []
+    speak = FakeVoice.speak
+
+    async def listen_in(self, text):
+        spoken.append(text)
+        await speak(self, text)
+
+    monkeypatch.setattr(FakeVoice, "speak", listen_in)
+    aria([ToolCall("1", "search_hotel_info", {"query": "spa"})], ["In Munnar."])
+    with TestClient(app).websocket_connect("/ws/talk", headers=ORIGIN) as socket:
+        socket.send_json({"type": "start"})
+        call = Call(socket)
+        assert call.until("sound")[1:] == [
+            {"type": "agent_text", "text": GREETING},
+            {"type": "sound", "text": "ready greeting"},
+        ]
+        call.say("Is there a spa?")
+        got = call.until("turn_metrics")
+
+    assert [m["text"] for m in got if m["type"] == "sound"] == ["ready filler", "In Munnar."]
+    assert spoken == ["In Munnar."]
+
+
+async def test_a_ready_made_phrase_does_not_overtake_live_words():
+    cascade.phrases.sounds[APOLOGY, 24000] = b"ready"
+    session = cascade.CascadeSession(None, PROFILES["standard"], {}, ChatSession())
+    session.tell = lambda *_, **__: asyncio.sleep(0)
+    await session.say("Your room is")
+    await session.say(APOLOGY)
+
+    assert session.voice.queue.get_nowait() == b"Your room is"
+    assert session.voice.queue.get_nowait() == APOLOGY.encode()
+
+
 # --- Limits and problems ----------------------------------------------------
 
 
@@ -387,9 +517,9 @@ def test_config_shows_what_is_available(aria, monkeypatch):
 # --- Sentences --------------------------------------------------------------
 
 
-def split(*pieces):
-    splitter = brain.SentenceSplitter()
-    return [s for piece in pieces for s in splitter.add(piece)] + [splitter.rest()]
+def split(*pieces, start_with_clause=False):
+    chunker = brain.Chunker(start_with_clause)
+    return [chunk for piece in pieces for chunk in chunker.add(piece)] + [chunker.rest()]
 
 
 @pytest.mark.parametrize(
@@ -404,3 +534,30 @@ def split(*pieces):
 )
 def test_text_is_cut_into_sentences(pieces, sentences):
     assert split(*pieces) == sentences
+
+
+@pytest.mark.parametrize(
+    ("pieces", "chunks"),
+    [
+        (["I'm sorry to say", ", but no", " pets. Sorry, really."], ["I'm sorry to say,", "but no pets.", "Sorry, really."]),
+        (["Yes, you can bring a dog, up to 15 kg."], ["Yes, you can bring a dog,", "up to 15 kg."]),
+        (["Yes, you can. Tea, or perhaps some coffee, now?"], ["Yes, you can.", "Tea, or perhaps some coffee, now?"]),
+        (["That will be ₹14,280 in all."], ["That will be ₹14,280 in all."]),
+        (["It opens at 7 a.m. and closes late, usually."], ["It opens at 7 a.m. and closes late,", "usually."]),
+    ],
+)
+def test_low_latency_starts_with_a_clause(pieces, chunks):
+    assert split(*pieces, start_with_clause=True) == chunks
+
+
+def test_only_low_latency_starts_with_a_clause(aria):
+    answer = "You can bring a dog, up to 15 kg."
+    for profile, first in (("standard", answer), ("low", "You can bring a dog,")):
+        llm = aria([answer])
+        app.dependency_overrides[get_llms] = lambda llm=llm: {"gemini": llm}
+        with TestClient(app).websocket_connect(f"/ws/talk?profile={profile}", headers=ORIGIN) as socket:
+            socket.send_json({"type": "start"})
+            call = Call(socket)
+            call.until("sound")
+            call.say("Pets?")
+            assert said(call.until("agent_text")) == [first]

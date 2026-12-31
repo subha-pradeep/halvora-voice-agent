@@ -95,7 +95,7 @@ def test_coming_months_have_the_right_year():
 def test_facts_stay_under_the_character_limit():
     small = replace(STANDARD, snippet_chars=200)
 
-    assert len(brain.find_facts("room in Goa", small)) <= 200
+    assert len(brain.find_facts(ChatSession(), "room in Goa", small)) <= 200
 
 
 def test_a_guest_cannot_fake_lines_of_the_conversation():
@@ -236,3 +236,44 @@ async def test_a_failed_booking_is_not_reported_as_done(fake_llm):
 
     with pytest.raises(LLMError):
         await ask("Yes, book it", llm)
+
+
+# --- Follow-up questions ----------------------------------------------------
+
+
+def facts_after(before, question, limit=2):
+    session = ChatSession(history=[Turn(before, "Yes.")])
+    return [chunk.title for chunk in brain.search_with_context(session, question, limit)]
+
+
+@pytest.mark.parametrize(
+    ("before", "question", "fact"),
+    [
+        ("Can I bring my dog to Goa?", "What about Mumbai?", "Can I bring my dog?"),
+        ("Is breakfast included in Goa?", "And in Munnar?", "Is breakfast included?"),
+        ("When is the best time to visit Goa?", "And Udaipur?", "Best time to visit Udaipur"),
+    ],
+)
+def test_a_follow_up_question_keeps_its_subject(before, question, fact):
+    assert fact in facts_after(before, question)
+    assert fact not in facts_after("Hello", question) or fact.startswith("Best time")
+
+
+def test_a_new_subject_comes_first():
+    facts = facts_after("Can I bring my dog to Goa?", "Do children stay free?")
+
+    assert facts[0] == "Do children stay free?"
+    assert len(facts) == len(set(facts)) == 2
+
+
+def test_the_model_gets_the_facts_for_a_follow_up():
+    session = ChatSession(history=[Turn("Can I bring my dog to Goa?", "Yes, up to 15 kg.")])
+
+    assert "Can I bring my dog?" in brain.user_prompt(session, "What about Mumbai?", PROFILES["low"])
+
+
+def test_no_fact_is_given_twice():
+    facts = facts_after("Can I bring my dog?", "Are pets allowed?", limit=4)
+
+    assert "Pets" in facts
+    assert len(facts) == len(set(facts))

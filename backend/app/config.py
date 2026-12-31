@@ -69,6 +69,7 @@ class Profile:
     max_words: int
     max_tokens: int  # a safety net, because reasoning can count towards it
     pause_ms: int  # the silence that ends the guest's turn
+    start_with_clause: bool  # speak the first few words before the sentence is complete
     voice_sample_rate: int
 
 
@@ -81,6 +82,7 @@ PROFILES = {
         max_words=60,
         max_tokens=600,
         pause_ms=500,
+        start_with_clause=False,
         voice_sample_rate=24000,
     ),
     "low": Profile(
@@ -91,6 +93,7 @@ PROFILES = {
         max_words=35,
         max_tokens=300,
         pause_ms=200,
+        start_with_clause=True,
         voice_sample_rate=16000,
     ),
 }

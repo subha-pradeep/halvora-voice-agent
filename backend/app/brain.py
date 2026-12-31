@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import date
+from itertools import zip_longest
 from typing import Any
 
 from app import kb
@@ -99,9 +100,24 @@ def coming_months(today: date) -> str:
     return ", ".join(f"{month:%B %Y}" for month in months)
 
 
-def find_facts(question: str, profile: Profile) -> str:
+def search_with_context(session: ChatSession, question: str, limit: int) -> list[kb.Chunk]:
+    """Finds facts for "What about Mumbai?" too, which only makes sense
+    together with the question before it.
+
+    The results take turns, newest question first, so that a change of
+    subject still works.
+    """
+    found = kb.search(question, limit)
+    if session.history:
+        together = kb.search(f"{session.history[-1].guest} {question}", limit)
+        turns = zip_longest(found, together)
+        found = list(dict.fromkeys(chunk for turn in turns for chunk in turn if chunk))
+    return found[:limit]
+
+
+def find_facts(session: ChatSession, question: str, profile: Profile) -> str:
     lines, used = [], 0
-    for chunk in kb.search(question, limit=profile.snippets):
+    for chunk in search_with_context(session, question, profile.snippets):
         line = f"- {chunk.title}: {chunk.text}"
         used += len(line)
         if used > profile.snippet_chars:
@@ -116,7 +132,7 @@ def user_prompt(session: ChatSession, message: str, profile: Profile) -> str:
     sections = [
         f"Now in India: {now:%A} {now.day} {now:%B %Y} ({now:%Y-%m-%d}), {now:%H:%M}.\n"
         f"Coming months: {coming_months(now.date())}.",
-        f"Facts that may help:\n{find_facts(message, profile)}",
+        f"Facts that may help:\n{find_facts(session, message, profile)}",
     ]
     if turns := session.history[-profile.history_turns :]:
         lines = []
@@ -129,25 +145,44 @@ def user_prompt(session: ChatSession, message: str, profile: Profile) -> str:
     return "\n\n".join(sections)
 
 
-# --- Cutting the answer into sentences --------------------------------------
+# --- Cutting the answer into chunks -----------------------------------------
 
 
-class SentenceSplitter:
-    """Collects streamed text, and gives back each sentence once it is complete."""
+class Chunker:
+    """Collects streamed text, and gives back each sentence once it is complete.
+
+    With `start_with_clause`, the very first chunk may be shorter, such as
+    "Yes, you can bring a dog," so that Aria starts to speak sooner.
+    """
 
     # The end of a sentence, except after short forms such as "Mr." and "a.m."
-    END = re.compile(r"(?<!\bMr)(?<!\bMrs)(?<!\bMs)(?<!\bDr)(?<!\bSt)(?<!\b[ap]\.m)[.!?]+[\"')”’]*\s+|\n+")
+    SENTENCE = re.compile(
+        r"(?<!\bMr)(?<!\bMrs)(?<!\bMs)(?<!\bDr)(?<!\bSt)(?<!\b[ap]\.m)[.!?]+[\"')”’]*\s+|\n+"
+    )
+    # At least three words. With fewer, such as "Yes,", the voice sounds chopped up.
+    CLAUSE = re.compile(r"\s*(?:\S+\s+){2,}?\S*[,;:]\s+")
 
-    def __init__(self) -> None:
+    def __init__(self, start_with_clause: bool = False) -> None:
         self.waiting = ""
+        self.want_clause = start_with_clause
 
     def add(self, text: str) -> list[str]:
         self.waiting += text
-        sentences = []
-        while match := self.END.search(self.waiting):
-            sentences.append(self.waiting[: match.end()].strip())
-            self.waiting = self.waiting[match.end() :]
-        return [sentence for sentence in sentences if sentence]
+        chunks = []
+        while end := self._end_of_chunk():
+            chunk, self.waiting = self.waiting[:end].strip(), self.waiting[end:]
+            if chunk:
+                chunks.append(chunk)
+                self.want_clause = False
+        return chunks
+
+    def _end_of_chunk(self) -> int:
+        """Where the next complete chunk ends, or 0 if there is none yet."""
+        sentence = self.SENTENCE.search(self.waiting)
+        ends = [sentence.end()] if sentence else []
+        if self.want_clause and (clause := self.CLAUSE.match(self.waiting)):
+            ends.append(clause.end())
+        return min(ends, default=0)
 
     def rest(self) -> str:
         """Whatever is left at the end of the answer."""

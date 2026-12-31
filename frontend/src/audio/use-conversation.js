@@ -25,6 +25,11 @@ function reducer(state, event) {
     case "transcript_interim":
     case "transcript_final": {
       const interim = event.type === "transcript_interim"
+      if (!event.text) {
+        // What sounded like a word was nothing after all
+        const entries = last?.interim ? state.entries.slice(0, -1) : state.entries
+        return { ...state, entries, activity: "listening" }
+      }
       const words = { text: event.text, interim }
       const entries =
         last?.who === "guest" && last.interim

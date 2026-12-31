@@ -8,8 +8,10 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import re
 import time
+from array import array
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any, Self
@@ -24,13 +26,16 @@ from app.data import hotel_data
 logger = logging.getLogger(__name__)
 
 DEEPGRAM_URL = "wss://api.deepgram.com/v1"
-CONNECT_SECONDS = 5
+CONNECT_SECONDS = 10  # a poor network can need more than 5
 
 MIC_SAMPLE_RATE = 16000
 LANGUAGE = "en-IN"
 
 # Deepgram hangs up after about 12 seconds without sound
 KEEP_ALIVE_SECONDS = 4
+
+# How long to wait when Deepgram says we ask for sound too often
+RETRY_SECONDS = 2
 
 # The silence that ends a turn if noise hides the normal pause. 1000 is the minimum.
 BACKUP_SILENCE_MS = 1000
@@ -90,7 +95,7 @@ class Connection:
                 if message["type"] == "Error":
                     raise DeepgramError(f"error {message.get('code', '')}")
                 if message["type"] == "Warning":
-                    logger.warning("Deepgram warning: %s", message.get("code"))
+                    logger.warning("Deepgram warning: %s", message.get("warn_code"))
                 yield message
         except ConnectionClosed:
             raise DeepgramError("connection lost") from None
@@ -113,10 +118,57 @@ class Interim:
 
 @dataclass(frozen=True)
 class Final:
-    """What the guest said, now that they have stopped."""
+    """What the guest said, now that they have stopped.
+
+    The text is empty if an Interim turned out to be nothing after all.
+    """
 
     text: str
     ended_ms_ago: int = field(default=0, compare=False)  # since their last word
+
+
+class PauseDetector:
+    """Notices by loudness that the guest has stopped talking.
+
+    Deepgram notices it too, but often a second later, above all in a noisy room.
+    """
+
+    FRAME_BYTES = MIC_SAMPLE_RATE * 2 * 20 // 1000  # 20 ms
+    QUIETEST_VOICE = 330  # out of 32,767
+
+    def __init__(self, pause_ms: int) -> None:
+        self.pause_frames = pause_ms // 20
+        self.waiting = b""
+        self.noise = 100.0  # how loud the room is without a voice
+        self.talking = False
+        self.quiet_frames = 0
+
+    def add(self, audio: bytes) -> bool:
+        """True once for each time that a voice has stopped for long enough."""
+        self.waiting += audio
+        stopped = False
+        while len(self.waiting) >= self.FRAME_BYTES:
+            frame = self.waiting[: self.FRAME_BYTES]
+            self.waiting = self.waiting[self.FRAME_BYTES :]
+            stopped = self._add_frame(array("h", frame)) or stopped
+        return stopped
+
+    def _add_frame(self, samples: array) -> bool:
+        loudness = math.sqrt(sum(sample * sample for sample in samples) / len(samples))
+        # Follow the room: quickly when it gets quieter, slowly when it gets louder
+        self.noise += (loudness - self.noise) * (0.2 if loudness < self.noise else 0.002)
+
+        # The end of a word is quieter than its start, so it needs less to go on
+        needed = max(self.QUIETEST_VOICE, self.noise * 3) * (0.6 if self.talking else 1)
+        if loudness > needed:
+            self.talking = True
+            self.quiet_frames = 0
+            return False
+        self.quiet_frames += 1
+        if self.talking and self.quiet_frames >= self.pause_frames:
+            self.talking = False
+            return True
+        return False
 
 
 class SpeechToText(Connection):
@@ -137,6 +189,9 @@ class SpeechToText(Connection):
             ("utterance_end_ms", BACKUP_SILENCE_MS),
         ]
         super().__init__(options + [("keyterm", name) for name in NAMES])
+        self.pause = PauseDetector(pause_ms)
+        self.quiet = asyncio.Event()  # nobody is talking, and no words are on their way
+        self.quiet.set()
         self.last_sent = 0.0
         self.seconds_sent = 0.0
         self.keep_alive_task: asyncio.Task[None] | None = None
@@ -155,6 +210,11 @@ class SpeechToText(Connection):
         self.last_sent = time.monotonic()
         self.seconds_sent += len(audio) / 2 / MIC_SAMPLE_RATE
         await self._send(audio)
+        stopped = self.pause.add(audio)
+        if self.pause.talking:
+            self.quiet.clear()
+        if stopped:
+            await self._send({"type": "Finalize"})  # don't wait for more, answer now
 
     async def finish(self) -> None:
         """No more sound is coming. events() ends after the last words."""
@@ -170,6 +230,7 @@ class SpeechToText(Connection):
     async def events(self) -> AsyncIterator[SpeechStarted | Interim | Final]:
         """A long sentence is settled in parts, so we collect them until a pause."""
         settled: list[str] = []
+        guessed = False  # there was an Interim in this turn
         last_word_end = 0.0  # in seconds from the start of the sound
 
         def final() -> Final:
@@ -190,12 +251,15 @@ class SpeechToText(Connection):
                     if words := best.get("words"):
                         last_word_end = words[-1]["end"]
                 elif text:
+                    guessed = True
                     yield Interim(" ".join([*settled, text]))
-                turn_ended = message["speech_final"]
+                turn_ended = message["speech_final"] or message.get("from_finalize", False)
+            if turn_ended and not self.pause.talking:
+                self.quiet.set()
 
-            if turn_ended and settled:
+            if turn_ended and (settled or guessed):
                 yield final()
-                settled = []
+                settled, guessed = [], False
         if settled:
             yield final()
 
@@ -229,20 +293,32 @@ class TextToSpeech(Connection):
             ("sample_rate", sample_rate),
         ]
         super().__init__(options)
-        self.unspoken = 0  # sentences sent, but not yet fully turned into sound
+        self.unspoken = False  # some text isn't fully turned into sound yet
+        self.buffered = False  # some of it was sent after the last Flush
         self.clearing = 0  # interruptions that Deepgram hasn't confirmed yet
 
     async def speak(self, text: str) -> None:
         text = speakable(text).strip()
         if not text:
             return
-        self.unspoken += 1
         await self._send({"type": "Speak", "text": text})
-        await self._send({"type": "Flush"})  # start now, don't wait for more text
+        if self.unspoken:
+            self.buffered = True  # events() flushes it when the sound before it is ready
+        else:
+            await self._flush()
+
+    async def _flush(self) -> None:
+        """Asks for the sound now, without waiting for more text.
+
+        Deepgram ignores all but 20 of these in a minute, so we never send
+        one for each sentence.
+        """
+        self.unspoken, self.buffered = True, False
+        await self._send({"type": "Flush"})
 
     async def clear(self) -> None:
         """The guest interrupted: forget everything that was still to be said."""
-        self.unspoken = 0
+        self.unspoken = self.buffered = False
         self.clearing += 1
         await self._send({"type": "Clear"})
 
@@ -257,6 +333,49 @@ class TextToSpeech(Connection):
             elif message["type"] == "Cleared":
                 self.clearing = max(0, self.clearing - 1)
             elif message["type"] == "Flushed" and not self.clearing and self.unspoken:
-                self.unspoken -= 1
-                if self.unspoken == 0:
+                if self.buffered:
+                    await self._flush()
+                else:
+                    self.unspoken = False
                     yield Spoken()
+            elif message["type"] == "Warning" and self.unspoken:
+                # Too many in a minute: without another try, she would stay silent
+                await asyncio.sleep(RETRY_SECONDS)
+                if self.unspoken:
+                    await self._flush()
+
+
+class PhraseCache:
+    """The sound of phrases that Aria says often, made once and then kept."""
+
+    def __init__(self, *phrases: str) -> None:
+        self.phrases = phrases
+        self.sounds: dict[tuple[str, int], bytes] = {}
+        self.preparing: set[int] = set()
+
+    def get(self, text: str, sample_rate: int) -> bytes | None:
+        return self.sounds.get((text, sample_rate))
+
+    async def prepare(self, sample_rate: int) -> None:
+        """Makes what is missing. If that fails, Aria just says it live."""
+        missing = [text for text in self.phrases if not self.get(text, sample_rate)]
+        if not missing or sample_rate in self.preparing:
+            return
+        self.preparing.add(sample_rate)
+        try:
+            async with TextToSpeech(sample_rate) as voice:
+                for text in missing:
+                    self.sounds[text, sample_rate] = await self._record(voice, text)
+        except DeepgramError as error:
+            logger.warning("Could not prepare the phrases: %s", error)
+        finally:
+            self.preparing.discard(sample_rate)
+
+    async def _record(self, voice: TextToSpeech, text: str) -> bytes:
+        await voice.speak(text)
+        sound = b""
+        async for event in voice.events():
+            if isinstance(event, Spoken):
+                return sound
+            sound += event
+        raise DeepgramError("the voice stopped")

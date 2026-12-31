@@ -1,6 +1,7 @@
 """One live conversation: ears -> brain -> voice, all running at the same time."""
 
 import asyncio
+import contextlib
 import json
 import logging
 import time
@@ -17,6 +18,7 @@ from app.deepgram import (
     DeepgramError,
     Final,
     Interim,
+    PhraseCache,
     SpeechToText,
     Spoken,
     TextToSpeech,
@@ -33,9 +35,15 @@ MIC_BYTES_PER_SECOND = MIC_SAMPLE_RATE * 2
 # but someone could send hours of sound at once and use up our credit.
 MAX_SECONDS_AHEAD = 5
 
+# If the guest goes on talking, Aria doesn't start. Real words reach us within
+# this time, so after it we can be sure that it was only noise.
+MAX_HOLD_SECONDS = 1
+
 GREETING = "Hello, I'm Aria, from Halvora. How can I help you today?"
 FILLER = "Let me check that."
 APOLOGY = "Sorry, I'm having trouble answering right now. Please try again in a moment."
+
+phrases = PhraseCache(GREETING, FILLER, APOLOGY)
 
 PROBLEMS = {
     "speech": "Aria can't hear or speak right now. Please try again in a minute.",
@@ -63,12 +71,18 @@ class CascadeSession:
         self.ears = SpeechToText(pause_ms=profile.pause_ms)
         self.voice = TextToSpeech(sample_rate=profile.voice_sample_rate)
         self.answer_task: asyncio.Task[None] | None = None
+        self.message = ""  # what Aria is answering
+        self.turn_before = 0
+        self.heard = False  # the guest has heard some of the answer
+        self.unfinished = ""  # words from before a pause, not answered yet
+        self.interruptions = 0
         self.playing_until = 0.0  # when the browser will have played all our sound
         self.timing: dict[str, Any] = {}
 
     async def run(self) -> None:
         """Runs until the guest leaves, the time is up or something breaks."""
         code = None
+        preparing = asyncio.create_task(phrases.prepare(self.profile.voice_sample_rate))
         try:
             async with self.ears, self.voice:
                 await self.tell("ready", sample_rate=self.profile.voice_sample_rate)
@@ -84,6 +98,8 @@ class CascadeSession:
             code = "speech"
         except WebSocketDisconnect:
             return
+        finally:
+            await stop(preparing)
         if code:
             await self.tell("error", code=code, message=PROBLEMS[code])
 
@@ -135,11 +151,17 @@ class CascadeSession:
             elif isinstance(event, Final):
                 await self.interrupt()
                 await self.tell("transcript_final", text=event.text)
+                self.message = f"{self.unfinished} {event.text}".strip()
+                self.unfinished = ""
+                if not self.message:
+                    continue
                 self.timing = {
                     "heard_at": time.monotonic(),
                     "end_of_turn_ms": event.ended_ms_ago,
                 }
-                self.answer_task = asyncio.create_task(self.answer(event.text))
+                self.heard = False
+                self.turn_before = self.session.turn
+                self.answer_task = asyncio.create_task(self.answer(self.message))
         raise DeepgramError("the ears stopped")
 
     async def play_voice(self) -> None:
@@ -147,14 +169,8 @@ class CascadeSession:
         async for event in self.voice.events():
             if isinstance(event, Spoken):
                 await self.report_timing()
-                continue
-            self.mark("first_sound_at")
-            seconds = len(event) / 2 / self.profile.voice_sample_rate
-            self.playing_until = max(self.playing_until, time.monotonic()) + seconds
-            try:
-                await self.browser.send_bytes(event)
-            except RuntimeError:
-                raise WebSocketDisconnect from None
+            else:
+                await self.play(event)
         raise DeepgramError("the voice stopped")
 
     # --- Speaking and being interrupted -------------------------------------
@@ -164,10 +180,31 @@ class CascadeSession:
             return
         await self.tell("agent_text", text=text)
         self.mark("first_text_at")
-        await self.voice.speak(text)
+        sound = phrases.get(text, self.profile.voice_sample_rate)
+        # A ready-made phrase must not overtake words that are still on their way
+        if sound and not self.voice.unspoken:
+            await self.play(sound)
+        else:
+            await self.voice.speak(text)
+
+    async def play(self, sound: bytes) -> None:
+        if not self.heard:
+            interruptions = self.interruptions
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self.ears.quiet.wait(), MAX_HOLD_SECONDS)
+            if self.interruptions != interruptions:
+                return  # they had more to say, so this answer is out of date
+        self.mark("first_sound_at")
+        self.heard = True
+        seconds = len(sound) / 2 / self.profile.voice_sample_rate
+        self.playing_until = max(self.playing_until, time.monotonic()) + seconds
+        try:
+            await self.browser.send_bytes(sound)
+        except RuntimeError:
+            raise WebSocketDisconnect from None
 
     async def answer(self, message: str) -> None:
-        sentences = brain.SentenceSplitter()
+        chunker = brain.Chunker(self.profile.start_with_clause)
         spoke = False
         try:
             async with aclosing(
@@ -176,13 +213,13 @@ class CascadeSession:
                 async for event in events:
                     self.mark("first_event_at")
                     if isinstance(event, brain.Text):
-                        for sentence in sentences.add(event.text):
-                            await self.say(sentence)
+                        for chunk in chunker.add(event.text):
+                            await self.say(chunk)
                             spoke = True
                     elif isinstance(event, brain.ToolUsed):
                         # The slow part comes now: the model reads the result.
                         # Say something, so that the guest isn't left in silence.
-                        await self.say(sentences.rest() or ("" if spoke else FILLER))
+                        await self.say(chunker.rest() or ("" if spoke else FILLER))
                         spoke = True
                         await self.tell(
                             "tool_call",
@@ -195,7 +232,7 @@ class CascadeSession:
                         self.timing["provider"] = event.provider
                         self.timing["model"] = event.model
                         self.timing["fallback_used"] = event.fallback_used
-            await self.say(sentences.rest())
+            await self.say(chunker.rest())
             if not self.voice.unspoken:
                 await self.report_timing()
         except LLMError:
@@ -208,16 +245,24 @@ class CascadeSession:
 
     async def interrupt(self) -> None:
         """Stops Aria at once, if she is thinking or speaking."""
-        thinking = self.answer_task is not None and not self.answer_task.done()
-        if not thinking and time.monotonic() >= self.playing_until:
+        task = self.answer_task
+        # An answer can be fully written while its sound is still on the way
+        unheard = task is not None and not self.heard
+        thinking = task is not None and not task.done()
+        if not (unheard or thinking) and time.monotonic() >= self.playing_until:
             return
+        self.interruptions += 1
         self.playing_until = 0.0
         self.timing = {}
         await self.voice.clear()
         await self.tell("clear")
-        if thinking:
-            await stop(self.answer_task)
-        self.session.interrupted()
+        if task:
+            await stop(task)
+            self.answer_task = None
+        if unheard and self.session.take_back(self.turn_before):
+            self.unfinished = self.message
+        else:
+            self.session.interrupted()
 
     # --- Timing -------------------------------------------------------------
 

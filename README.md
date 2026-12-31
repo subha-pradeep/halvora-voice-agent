@@ -6,8 +6,8 @@ hotel group. This is a portfolio project built with FastAPI and React.
 [![CI](https://github.com/subha-pradeep/halvora-voice-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/subha-pradeep/halvora-voice-agent/actions/workflows/ci.yml)
 
 **Status:** early development. You can talk to Aria in the browser, and
-she can book and cancel rooms. Faster answers, a latency dashboard and a live
-site are still to come.
+she can book and cancel rooms. A latency dashboard and a live site are still to
+come.
 
 ## Tech stack
 
@@ -126,6 +126,18 @@ in `frontend/src/audio/`.
 - **Limits:** 15 minutes for each conversation, 2 at once for each visitor and
   5 in all (`MAX_SESSIONS`). Only pages from `PUBLIC_BASE_URL` can connect.
 - **Latency:** the page measures from the guest's last sound to Aria's first.
+
+What keeps the wait short:
+
+- **Hearing the pause ourselves:** the server measures how loud the microphone
+  is. After a pause (0.5 s in Standard, 0.2 s in Low latency) it tells Deepgram
+  to finish the sentence. Deepgram's own, slower detection is the backup.
+- **Pausing to think:** if the guest goes on before Aria has made a sound, she
+  drops the half question and answers the whole one.
+- **Starting early:** Low latency speaks the first few words before the first
+  sentence is complete.
+- **Ready-made phrases:** the greeting and "Let me check that" are made once,
+  in the first conversation after the server starts, and then played at once.
 
 ## Photos
 
