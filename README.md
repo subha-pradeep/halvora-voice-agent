@@ -5,8 +5,9 @@ hotel group. This is a portfolio project built with FastAPI and React.
 
 [![CI](https://github.com/subha-pradeep/halvora-voice-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/subha-pradeep/halvora-voice-agent/actions/workflows/ci.yml)
 
-**Status:** early development. The website works, and you can chat with Aria
-in text; her voice is still to come.
+**Status:** early development. The website works, you can chat with Aria
+in text, and she can hear and speak; talking to her in the browser is still to
+come.
 
 ## Tech stack
 
@@ -95,6 +96,22 @@ The same agent answers at `POST /api/chat`.
 - **Limits:** 10 messages a minute for each visitor, and at most two rounds of
   tools for each message. Conversations are kept in memory only, and are
   forgotten after 30 quiet minutes.
+
+## Aria's ears and voice
+
+Both come from Deepgram, over WebSockets, in `backend/app/deepgram.py`. Add
+`DEEPGRAM_API_KEY` to `.env`, then hear her and see what she makes of it:
+
+```bash
+cd backend
+.venv/bin/python speak.py
+```
+
+- **Hearing:** words arrive while the guest is still speaking, and a short
+  pause ends their turn. The hotel names are sent along, so that they are
+  spelled correctly.
+- **Speaking:** one connection stays open for the whole conversation. When the
+  guest interrupts, the rest of the old sentence is thrown away.
 
 ## Photos
 

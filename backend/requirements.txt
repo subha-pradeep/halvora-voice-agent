@@ -6,6 +6,7 @@ sqlmodel==0.0.67
 rank-bm25==0.2.2
 google-genai==3.12.0
 openai==3.77.0
+websockets==17.4
 
 # Tests
 pytest==9.2.0

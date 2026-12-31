@@ -3,7 +3,7 @@ from datetime import datetime
 
 import pytest
 
-from app import brain, db, tools
+from app import brain, db, deepgram, tools
 from app.llm import get_llms
 from app.main import app
 from app.pricing import INDIA
@@ -43,9 +43,10 @@ def session():
 
 
 @pytest.fixture(autouse=True)
-def no_real_llms():
+def no_real_services(monkeypatch):
     """Your .env may hold real keys, so make sure no test can ever use them."""
     app.dependency_overrides[get_llms] = lambda: {}
+    monkeypatch.setattr(deepgram, "DEEPGRAM_URL", "ws://127.0.0.1:1/v1")
     yield
     app.dependency_overrides.clear()
 

@@ -31,6 +31,10 @@ class Settings(BaseSettings):
     openai_api_key: SecretStr = SecretStr("")
     openai_model: str = ""
 
+    deepgram_api_key: SecretStr = SecretStr("")
+    deepgram_stt_model: str = "nova-3"
+    deepgram_tts_voice: str = "aura-2-thalia-en"
+
     @field_validator("public_base_url")
     @classmethod
     def remove_trailing_slash(cls, value: str) -> str:
