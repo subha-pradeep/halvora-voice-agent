@@ -55,7 +55,7 @@ export default function Home() {
         </div>
       </section>
 
-      <section className="shell pt-28 md:pt-40">
+      <section id="packages" className="shell pt-28 md:pt-40">
         <h2>Something extra</h2>
         <p className="mt-5 max-w-prose">
           Add a package to a room booking. The price covers the whole stay.

@@ -1,9 +1,58 @@
-"""Protections that apply to every request."""
+"""Limits on the size and number of requests."""
 
+import math
+import time
+from collections import deque
+
+from fastapi import HTTPException, Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 MAX_BODY_BYTES = 64 * 1024
+
+
+class RateLimiter:
+    """Lets each visitor make `max_requests` in any `seconds`. Then sends a 429.
+
+    The counts are kept in memory, so this only works with one server process.
+    """
+
+    def __init__(self, max_requests: int, seconds: int) -> None:
+        self.max_requests = max_requests
+        self.seconds = seconds
+        self.recent: dict[str, deque[float]] = {}  # visitor -> times of requests
+        self.next_cleanup = 0.0
+
+    async def __call__(self, request: Request) -> None:
+        """Used as a FastAPI dependency."""
+        wait = self.seconds_to_wait(request.client.host if request.client else "unknown")
+        if wait:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many requests. Please try again in a minute",
+                headers={"Retry-After": str(wait)},
+            )
+
+    def seconds_to_wait(self, visitor: str) -> int:
+        """Counts one request. Returns 0 if it is allowed."""
+        now = time.monotonic()
+        self._forget_old_visitors(now)
+
+        times = self.recent.setdefault(visitor, deque())
+        while times and times[0] <= now - self.seconds:
+            times.popleft()
+        if len(times) >= self.max_requests:
+            return math.ceil(times[0] + self.seconds - now)
+        times.append(now)
+        return 0
+
+    def _forget_old_visitors(self, now: float) -> None:
+        # Without this, the dictionary would grow for as long as the app runs
+        if now < self.next_cleanup:
+            return
+        self.next_cleanup = now + self.seconds
+        cutoff = now - self.seconds
+        self.recent = {who: times for who, times in self.recent.items() if times[-1] > cutoff}
 
 
 class BodySizeLimitMiddleware:

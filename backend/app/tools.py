@@ -19,7 +19,7 @@ from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlmodel import Session, select
 
-from app import db
+from app import db, kb
 from app.data.hotel_data import HOTELS
 from app.models import Booking, CallbackRequest, RoomNight
 from app.pricing import (
@@ -133,6 +133,10 @@ class CallbackInput(BaseModel):
     phone: Phone
     name: Name
     reason: Annotated[str, Field(max_length=300), AfterValidator(clean_text)]
+
+
+class SearchInput(BaseModel):
+    query: Annotated[str, Field(max_length=kb.MAX_QUERY_LENGTH), AfterValidator(clean_text)]
 
 
 def explain(error: ValidationError) -> str:
@@ -415,11 +419,19 @@ def request_callback(data: CallbackInput, session: ChatSession) -> dict[str, Any
     return {"status": "saved", "next": "Say that the team will call back"}
 
 
+def search_hotel_info(data: SearchInput, session: ChatSession) -> dict[str, Any]:
+    chunks = kb.search(data.query)
+    if not chunks:
+        return {"results": [], "next": "Say that you don't have this information. Don't guess"}
+    return {"results": [{"title": chunk.title, "text": chunk.text} for chunk in chunks]}
+
+
 TOOLS: dict[str, tuple[type[BaseModel], Callable[..., dict[str, Any]]]] = {
     "check_availability": (AvailabilityInput, check_availability),
     "create_booking": (CreateBookingInput, create_booking),
     "lookup_booking": (LookupInput, lookup_booking),
     "cancel_booking": (CancelInput, cancel_booking),
+    "search_hotel_info": (SearchInput, search_hotel_info),
     "request_callback": (CallbackInput, request_callback),
 }
 

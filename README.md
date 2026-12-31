@@ -5,8 +5,8 @@ hotel group. This is a portfolio project built with FastAPI and React.
 
 [![CI](https://github.com/subha-pradeep/halvora-voice-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/subha-pradeep/halvora-voice-agent/actions/workflows/ci.yml)
 
-**Status:** early development. The website and the booking tools work; the
-voice agent that uses them is still to come.
+**Status:** early development. The website, the hotel search and the booking
+tools work; the voice agent that uses them is still to come.
 
 ## Tech stack
 
@@ -68,6 +68,13 @@ cd backend
   the phone number. Five failed tries block it for that conversation.
 
 Bookings are saved in `backend/storage/halvora.db`, which git ignores.
+
+## Search
+
+The search box on the Questions page and Aria's `search_hotel_info` tool share
+one knowledge base, in `backend/app/kb.py`. It cuts the hotel facts into short
+chunks and ranks them with BM25, in memory, with no outside service. Each
+visitor can search 30 times a minute.
 
 ## Photos
 

@@ -1,4 +1,5 @@
 import { combine, useApi } from "@/api"
+import { HotelSearch } from "@/components/hotel-search"
 import { PageStatus } from "@/components/page-status"
 import {
   Accordion,
@@ -22,6 +23,7 @@ export default function Faq() {
     <>
       <section className="shell py-14 md:py-20">
         <h1>Questions, answered</h1>
+        <HotelSearch />
       </section>
 
       <div className="shell flex flex-col gap-16">
