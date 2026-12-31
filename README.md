@@ -3,17 +3,19 @@
 A voice concierge called Aria for Halvora Hotels & Retreats, a **fictional**
 hotel group. This is a portfolio project built with FastAPI and React.
 
-**Status:** early development. The website and its content API work; the
-booking tools and the voice agent are still to come.
+[![CI](https://github.com/subha-pradeep/halvora-voice-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/subha-pradeep/halvora-voice-agent/actions/workflows/ci.yml)
+
+**Status:** early development. The website and the booking tools work; the
+voice agent that uses them is still to come.
 
 ## Tech stack
 
-- **Backend:** Python 3.12, FastAPI, Uvicorn, pytest
+- **Backend:** Python 3.12, FastAPI, Uvicorn, SQLModel with SQLite, pytest
 - **Frontend:** React, Vite, Tailwind CSS, shadcn/ui
 
 ## Run it locally
 
-You need Python 3.11 or newer and Node.js 22.12 or newer.
+You need Python 3.11 or newer and Node.js 22.22 or newer.
 
 **1. Settings** (optional for now, because the defaults work)
 
@@ -48,6 +50,24 @@ Open http://localhost:5173.
 Every hotel, price, policy and FAQ is in `backend/app/data/hotel_data.py`. The
 website reads them through `/api/site/...`, so changing that one file changes
 the site.
+
+## Bookings
+
+Aria's tools are in `backend/app/tools.py`. To try them without a voice agent:
+
+```bash
+cd backend
+.venv/bin/python try_booking.py
+```
+
+- **No double booking:** a room is reserved for every night in one database
+  transaction, so two guests can't both get the last room.
+- **Cancelling takes two steps:** the guest hears the fee first, and the code
+  refuses to cancel until they have replied.
+- **Opening a booking** needs the confirmation code and the last 4 digits of
+  the phone number. Five failed tries block it for that conversation.
+
+Bookings are saved in `backend/storage/halvora.db`, which git ignores.
 
 ## Photos
 
