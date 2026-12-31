@@ -234,8 +234,8 @@ async def test_database_errors_are_hidden_from_guests_and_logs(session, monkeypa
         with db.open_session() as database:
             database.connection().exec_driver_sql("INSERT INTO nowhere VALUES (?)", (data.phone,))
 
-    model = tools.TOOLS["request_callback"][0]
-    monkeypatch.setitem(tools.TOOLS, "request_callback", (model, broken))
+    tool = tools.TOOLS["request_callback"]._replace(run=broken)
+    monkeypatch.setitem(tools.TOOLS, "request_callback", tool)
     result = await run_tool(
         "request_callback", {"phone": "9876543210", "name": "Asha", "reason": "Hi"}, session
     )

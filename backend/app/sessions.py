@@ -1,10 +1,13 @@
-"""What we remember about one conversation, for the safety rules."""
+"""What we remember about each conversation. Kept in memory only."""
 
-from dataclasses import dataclass
+import secrets
+import time
+from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 
 MAX_FAILED_LOOKUPS = 5
+MAX_HISTORY_TURNS = 12
 
 
 @dataclass(frozen=True)
@@ -18,15 +21,58 @@ class PendingCancellation:
 
 
 @dataclass
+class Turn:
+    guest: str
+    aria: str = ""
+    tool_notes: list[str] = field(default_factory=list)
+
+
+@dataclass
 class ChatSession:
     ip: str = "unknown"
     turn: int = 0  # goes up by one each time the guest speaks
     failed_lookups: int = 0
     pending_cancellation: PendingCancellation | None = None
+    history: list[Turn] = field(default_factory=list)
+    busy: bool = False  # Aria is answering right now
+    last_used: float = 0.0
 
     def start_turn(self) -> None:
         self.turn += 1
 
+    def remember(self, turn: Turn) -> None:
+        self.history.append(turn)
+        del self.history[:-MAX_HISTORY_TURNS]
+
     @property
     def lookups_blocked(self) -> bool:
         return self.failed_lookups >= MAX_FAILED_LOOKUPS
+
+
+class SessionStore:
+    """All open conversations. Forgets quiet ones, so memory can't fill up."""
+
+    def __init__(self, max_sessions: int = 1000, idle_seconds: int = 30 * 60) -> None:
+        self.max_sessions = max_sessions
+        self.idle_seconds = idle_seconds
+        self.sessions: dict[str, ChatSession] = {}
+
+    def open(self, session_id: str | None, ip: str) -> tuple[str, ChatSession]:
+        """Continues a conversation, or starts one if the id is unknown.
+
+        We always choose the id ourselves. If visitors could, someone might
+        pick an easy one, and others could join their conversation.
+        """
+        now = time.monotonic()
+        oldest = now - self.idle_seconds
+        self.sessions = {
+            key: chat for key, chat in self.sessions.items() if chat.last_used > oldest or chat.busy
+        }
+        if session_id not in self.sessions:
+            if len(self.sessions) >= self.max_sessions:
+                del self.sessions[min(self.sessions, key=lambda key: self.sessions[key].last_used)]
+            session_id = secrets.token_urlsafe(16)
+            self.sessions[session_id] = ChatSession(ip=ip)
+        session = self.sessions[session_id]
+        session.last_used = now
+        return session_id, session

@@ -1,8 +1,11 @@
+import asyncio
 from datetime import datetime
 
 import pytest
 
-from app import db, tools
+from app import brain, db, tools
+from app.llm import get_llms
+from app.main import app
 from app.pricing import INDIA
 from app.sessions import ChatSession
 
@@ -18,6 +21,7 @@ class Clock:
 def clock(monkeypatch):
     clock = Clock()
     monkeypatch.setattr(tools, "now_in_india", lambda: clock.now)
+    monkeypatch.setattr(brain, "now_in_india", lambda: clock.now)
     return clock
 
 
@@ -36,3 +40,35 @@ def session():
     session = ChatSession(ip="203.0.113.7")
     session.start_turn()
     return session
+
+
+@pytest.fixture(autouse=True)
+def no_real_llms():
+    """Your .env may hold real keys, so make sure no test can ever use them."""
+    app.dependency_overrides[get_llms] = lambda: {}
+    yield
+    app.dependency_overrides.clear()
+
+
+class FakeLLM:
+    """Plays back prepared answers, one for each time it is asked."""
+
+    def __init__(self, provider, *answers):
+        self.provider = provider
+        self.model = f"{provider}-model"
+        self.answers = list(answers)
+        self.prompts = []
+
+    async def stream(self, prompt):
+        self.prompts.append(prompt)
+        for event in self.answers.pop(0):
+            if isinstance(event, Exception):
+                raise event
+            if event == "SILENCE":
+                await asyncio.sleep(60)
+            yield event
+
+
+@pytest.fixture
+def fake_llm():
+    return FakeLLM

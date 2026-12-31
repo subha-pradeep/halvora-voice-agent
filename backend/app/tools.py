@@ -11,7 +11,8 @@ import secrets
 from collections.abc import Callable
 from datetime import date, timedelta
 from decimal import Decimal
-from typing import Annotated, Any, Literal
+from functools import cache
+from typing import Annotated, Any, Literal, NamedTuple
 
 from pydantic import AfterValidator, BaseModel, Field, ValidationError, model_validator
 from sqlalchemy import func, update
@@ -426,25 +427,74 @@ def search_hotel_info(data: SearchInput, session: ChatSession) -> dict[str, Any]
     return {"results": [{"title": chunk.title, "text": chunk.text} for chunk in chunks]}
 
 
-TOOLS: dict[str, tuple[type[BaseModel], Callable[..., dict[str, Any]]]] = {
-    "check_availability": (AvailabilityInput, check_availability),
-    "create_booking": (CreateBookingInput, create_booking),
-    "lookup_booking": (LookupInput, lookup_booking),
-    "cancel_booking": (CancelInput, cancel_booking),
-    "search_hotel_info": (SearchInput, search_hotel_info),
-    "request_callback": (CallbackInput, request_callback),
+class Tool(NamedTuple):
+    input_model: type[BaseModel]
+    run: Callable[..., dict[str, Any]]
+    description: str  # tells the language model when to use it
+
+
+TOOLS = {
+    "check_availability": Tool(
+        AvailabilityInput,
+        check_availability,
+        "Free rooms and total prices for a hotel and dates.",
+    ),
+    "create_booking": Tool(
+        CreateBookingInput,
+        create_booking,
+        "Books a room. Only after the guest has said yes to every detail and the total. "
+        "room_type is the id from check_availability.",
+    ),
+    "lookup_booking": Tool(LookupInput, lookup_booking, "Finds a booking."),
+    "cancel_booking": Tool(
+        CancelInput,
+        cancel_booking,
+        "Without confirm: returns the fee and changes nothing. With confirm true: cancels. "
+        "Only after the guest has heard the fee and agreed.",
+    ),
+    "search_hotel_info": Tool(
+        SearchInput,
+        search_hotel_info,
+        "Searches policies, amenities, dining, packages, local tips and FAQs.",
+    ),
+    "request_callback": Tool(
+        CallbackInput, request_callback, "Asks the hotel team to phone the guest."
+    ),
 }
+
+# The parts of a schema that a model needs. The rest only costs tokens.
+SCHEMA_KEYS = ("type", "enum", "format")
+
+
+@cache
+def tool_schemas() -> list[dict[str, Any]]:
+    """Describes the tools to a language model, from the same input checks."""
+    schemas = []
+    for name, tool in TOOLS.items():
+        full = tool.input_model.model_json_schema()
+        properties = {}
+        for field, details in full["properties"].items():
+            # An optional field is listed as [its type, null]
+            details = details.get("anyOf", [details])[0]
+            properties[field] = {key: details[key] for key in SCHEMA_KEYS if key in details}
+        parameters = {
+            "type": "object",
+            "properties": properties,
+            "required": full.get("required", []),
+        }
+        schemas.append({"name": name, "description": tool.description, "parameters": parameters})
+    return schemas
 
 
 async def run_tool(name: str, arguments: dict[str, Any], session: ChatSession) -> dict[str, Any]:
     """Runs one tool. Problems come back as {"error": ...}, never as exceptions."""
     if name not in TOOLS:
         return {"error": f"Unknown tool: {name}"}
-    input_model, tool = TOOLS[name]
+    tool = TOOLS[name]
     try:
-        data = input_model.model_validate(arguments)
+        data = tool.input_model.model_validate(arguments)
         # In a separate thread, so the database never holds up live audio
-        return await asyncio.to_thread(tool, data, session)
+        return await asyncio.to_thread(tool.run, data, session)
     except ValidationError as error:
         return {"error": explain(error)}
     except ToolError as error:

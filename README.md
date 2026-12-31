@@ -5,8 +5,8 @@ hotel group. This is a portfolio project built with FastAPI and React.
 
 [![CI](https://github.com/subha-pradeep/halvora-voice-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/subha-pradeep/halvora-voice-agent/actions/workflows/ci.yml)
 
-**Status:** early development. The website, the hotel search and the booking
-tools work; the voice agent that uses them is still to come.
+**Status:** early development. The website works, and you can chat with Aria
+in text; her voice is still to come.
 
 ## Tech stack
 
@@ -75,6 +75,26 @@ The search box on the Questions page and Aria's `search_hotel_info` tool share
 one knowledge base, in `backend/app/kb.py`. It cuts the hotel facts into short
 chunks and ranks them with BM25, in memory, with no outside service. Each
 visitor can search 30 times a minute.
+
+## Chatting with Aria
+
+Copy `.env.example` to `.env` and add a Gemini key, a Groq key or both. Then:
+
+```bash
+cd backend
+.venv/bin/python chat.py
+```
+
+The same agent answers at `POST /api/chat`.
+
+- **Two providers:** the standard mode asks Gemini first and the low latency
+  mode asks Groq first. If one fails before it has said anything, the other
+  answers.
+- **Facts, not guesses:** each message is sent with the hotel facts that match
+  it, and Aria has six tools for everything else.
+- **Limits:** 10 messages a minute for each visitor, and at most two rounds of
+  tools for each message. Conversations are kept in memory only, and are
+  forgotten after 30 quiet minutes.
 
 ## Photos
 
