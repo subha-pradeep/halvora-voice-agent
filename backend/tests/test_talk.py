@@ -89,6 +89,7 @@ class FakeEars(FakeSpeech):
 class FakeVoice(FakeSpeech):
     unspoken = False
     waiting = 0
+    finishes = True
     clears = 0
 
     async def speak(self, text):
@@ -100,7 +101,7 @@ class FakeVoice(FakeSpeech):
         async for sound in super().events():
             yield sound
             self.waiting -= 1
-            if self.waiting == 0:
+            if self.waiting == 0 and self.finishes:
                 self.unspoken = False
                 yield Spoken()
 
@@ -148,6 +149,13 @@ class Call:
                 got.append(cascade.read_message(message["text"]))
         return got
 
+    def until_turn_ends(self, last_sound):
+        """The timings can arrive before, between or after the sounds."""
+        got = self.until("turn_metrics")
+        if {"type": "sound", "text": last_sound} not in got:
+            got += self.until_sound(last_sound)
+        return got
+
     def until_sound(self, text):
         got = []
         while not got or got[-1].get("text") != text:
@@ -191,7 +199,7 @@ def test_a_turn_from_words_to_voice(aria, call):
     llm = aria(["Goa has a pool. ", "Would you like ", "to stay there?"])
     call.socket.send_bytes(b"interim:is there")
     call.say("Is there a pool?")
-    got = call.until("turn_metrics")
+    got = call.until_turn_ends("Would you like to stay there?")
 
     assert {"type": "transcript_interim", "text": "is there"} in got
     assert {"type": "transcript_final", "text": "Is there a pool?"} in got
@@ -199,7 +207,7 @@ def test_a_turn_from_words_to_voice(aria, call):
     assert [m["text"] for m in got if m["type"] == "sound"][-2:] == said(got)
     assert f"Aria: {GREETING}" in llm.prompts[0].user
 
-    metrics = got[-1]
+    [metrics] = [m for m in got if m["type"] == "turn_metrics"]
     assert metrics["end_of_turn_ms"] == 300
     assert metrics["provider"] == "gemini"
     assert 0 <= metrics["llm_ttft_ms"] <= metrics["response_ms"] < 2000
@@ -256,6 +264,43 @@ def test_words_interrupt_aria(aria, call):
     call.say("Wait")
     assert "Sorry, go ahead." in said(call.until_sound("Sorry, go ahead."))
     assert "Aria: A very long answer. (interrupted here)" in llm.prompts[1].user
+
+
+def test_timings_do_not_wait_for_the_voice_to_finish(aria, call, monkeypatch):
+    # The guest may interrupt or hang up before that
+    monkeypatch.setattr(FakeVoice, "finishes", False)
+    aria(["Goa has a pool."])
+    call.say("Is there a pool?")
+
+    assert len([m for m in call.until("turn_metrics") if m["type"] == "turn_metrics"]) == 1
+
+
+def test_timings_wait_for_the_end_of_the_answer(aria, call, monkeypatch):
+    async def slow(prompt):
+        yield "Goa has a pool. "
+        await asyncio.sleep(0.05)
+        yield " "
+
+    monkeypatch.setattr(aria(), "stream", slow)
+    call.say("Is there a pool?")
+    got = call.until("turn_metrics")
+
+    assert {"type": "sound", "text": "Goa has a pool."} in got
+    assert got[-1]["provider"] == "gemini"
+
+
+def test_timings_wait_for_the_first_sound(aria, call, monkeypatch):
+    play = cascade.CascadeSession.play
+
+    async def late(self, sound):
+        await asyncio.sleep(0.05)
+        await play(self, sound)
+
+    monkeypatch.setattr(cascade.CascadeSession, "play", late)
+    aria(["Goa has a pool."])
+    call.say("Is there a pool?")
+
+    assert call.until("turn_metrics")[-1]["response_ms"] >= 50
 
 
 def test_noise_does_not_interrupt(aria, call):
@@ -407,10 +452,12 @@ def test_ready_made_phrases_are_played_without_the_live_voice(aria, monkeypatch)
             {"type": "sound", "text": "ready greeting"},
         ]
         call.say("Is there a spa?")
-        got = call.until("turn_metrics")
+        got = call.until_turn_ends("In Munnar.")
 
     assert [m["text"] for m in got if m["type"] == "sound"] == ["ready filler", "In Munnar."]
     assert spoken == ["In Munnar."]
+    [metrics] = [m for m in got if m["type"] == "turn_metrics"]
+    assert metrics["tts_ttfb_ms"] is None  # nothing had to be spoken live
 
 
 async def test_a_ready_made_phrase_does_not_overtake_live_words():

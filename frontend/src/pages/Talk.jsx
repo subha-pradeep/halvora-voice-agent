@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import { MicIcon, SquareIcon } from "lucide-react"
+import { Link } from "react-router"
 
 import { useApi } from "@/api"
 import { useConversation } from "@/audio/use-conversation"
@@ -110,7 +111,10 @@ export default function Talk() {
         <p className="mt-10 max-w-md text-sm text-muted-foreground">
           Halvora is fictional, so please use a made-up name and phone number. Deepgram turns your
           voice into text, and Google or Groq writes the answers. We don’t keep the sound or the
-          conversation, only a booking or callback request you make.
+          conversation, only a booking or callback request you make, and how long each answer took.{" "}
+          <Link to="/dashboard" className="text-link">
+            See how fast Aria answers
+          </Link>
         </p>
       </section>
 

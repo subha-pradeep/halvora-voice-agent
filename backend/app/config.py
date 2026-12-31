@@ -35,6 +35,9 @@ class Settings(BaseSettings):
     deepgram_stt_model: str = "nova-3"
     deepgram_tts_voice: str = "aura-2-thalia-en"
 
+    # Needed to clear the measurements. Empty means that nobody can.
+    admin_token: SecretStr = SecretStr("")
+
     # How many people can talk to Aria at the same time
     max_sessions: int = 5
 

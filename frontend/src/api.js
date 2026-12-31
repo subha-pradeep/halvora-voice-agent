@@ -15,8 +15,19 @@ export async function getJson(path, options) {
   return response.json()
 }
 
+// Saves how long one answer took. A call must never stop because this failed.
+export function saveMetric(metric) {
+  fetch("/api/metrics", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(metric),
+    keepalive: true, // finishes even if the visitor closes the page
+  }).catch(() => {})
+}
+
 // Loads data for a page. `data` stays null until it arrives.
-export function useApi(path) {
+// With `refreshSeconds`, it is loaded again and again while the page is visible.
+export function useApi(path, { refreshSeconds } = {}) {
   const [result, setResult] = useState({ path, data: null, error: null })
   const [attempt, setAttempt] = useState(0)
 
@@ -27,13 +38,20 @@ export function useApi(path) {
     getJson(path, { signal: controller.signal })
       .then((data) => setResult({ path, data, error: null }))
       .catch((error) => {
-        if (!controller.signal.aborted) {
-          setResult({ path, data: null, error })
-        }
+        if (controller.signal.aborted) return
+        // If only a refresh failed, keep the numbers we already have
+        setResult((old) => ({ path, data: old.path === path ? old.data : null, error }))
       })
 
     return () => controller.abort()
   }, [path, attempt])
+
+  useEffect(() => {
+    if (!refreshSeconds) return
+    const refresh = () => document.hidden || setAttempt((n) => n + 1)
+    const timer = setInterval(refresh, refreshSeconds * 1000)
+    return () => clearInterval(timer)
+  }, [refreshSeconds])
 
   function retry() {
     setResult({ path, data: null, error: null })
@@ -45,6 +63,7 @@ export function useApi(path) {
   return {
     data: isCurrent ? result.data : null,
     error: isCurrent ? result.error : null,
+    lastData: result.data, // may still be the previous path's
     retry,
   }
 }

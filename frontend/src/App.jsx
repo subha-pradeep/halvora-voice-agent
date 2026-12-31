@@ -1,6 +1,7 @@
-import { useEffect, useRef } from "react"
+import { lazy, Suspense, useEffect, useRef } from "react"
 import { BrowserRouter, Route, Routes, useLocation } from "react-router"
 
+import { PageStatus } from "@/components/page-status"
 import { SiteFooter } from "@/components/site-footer"
 import { SiteHeader } from "@/components/site-header"
 import About from "@/pages/About"
@@ -11,6 +12,9 @@ import Hotel from "@/pages/Hotel"
 import NotFound from "@/pages/NotFound"
 import Pricing from "@/pages/Pricing"
 import Talk from "@/pages/Talk"
+
+// Loaded only when opened, because the chart library is large
+const Dashboard = lazy(() => import("@/pages/Dashboard"))
 
 function Page() {
   const { pathname, hash } = useLocation()
@@ -58,6 +62,14 @@ function Page() {
           <Route path="/faq" element={<Faq />} />
           <Route path="/about" element={<About />} />
           <Route path="/talk" element={<Talk />} />
+          <Route
+            path="/dashboard"
+            element={
+              <Suspense fallback={<PageStatus />}>
+                <Dashboard />
+              </Suspense>
+            }
+          />
           <Route path="*" element={<NotFound />} />
         </Routes>
       </main>

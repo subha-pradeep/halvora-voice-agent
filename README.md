@@ -6,13 +6,13 @@ hotel group. This is a portfolio project built with FastAPI and React.
 [![CI](https://github.com/subha-pradeep/halvora-voice-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/subha-pradeep/halvora-voice-agent/actions/workflows/ci.yml)
 
 **Status:** early development. You can talk to Aria in the browser, and
-she can book and cancel rooms. A latency dashboard and a live site are still to
-come.
+she can book and cancel rooms. A dashboard shows how fast she answers. A live site
+is still to come.
 
 ## Tech stack
 
 - **Backend:** Python 3.12, FastAPI, Uvicorn, SQLModel with SQLite, pytest
-- **Frontend:** React, Vite, Tailwind CSS, shadcn/ui
+- **Frontend:** React, Vite, Tailwind CSS, shadcn/ui, Recharts
 
 ## Run it locally
 
@@ -138,6 +138,27 @@ What keeps the wait short:
   sentence is complete.
 - **Ready-made phrases:** the greeting and "Let me check that" are made once,
   in the first conversation after the server starts, and then played at once.
+
+## Latency dashboard
+
+http://localhost:5173/dashboard compares Standard with Low latency, using only
+real conversations. After each answer, the browser sends the timings to
+`POST /api/metrics`: how long the guest waited, and how long each stage took.
+What was said is never saved. Values that can't be true are refused.
+
+- **Typical wait** is the median, and **slow wait** is the 90th percentile.
+- Answers from the backup AI are marked, and can be shown separately.
+- A poor internet connection makes the waits longer, because live sound needs a
+  steady 256 kbit/s.
+
+To clear the measurements, put a long random value in `ADMIN_TOKEN` in `.env`
+(`openssl rand -hex 32` makes one), restart the backend and run this from the
+project folder. It can't be undone.
+
+```bash
+curl -X DELETE http://localhost:8000/api/metrics \
+  -H "Authorization: Bearer $(grep '^ADMIN_TOKEN=' .env | cut -d= -f2)"
+```
 
 ## Photos
 

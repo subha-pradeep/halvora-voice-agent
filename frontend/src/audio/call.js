@@ -1,3 +1,4 @@
+import { saveMetric } from "@/api"
 import workletUrl from "@/audio/mic-worklet.js?url&no-inline"
 import { Player } from "@/audio/player"
 import { VoiceDetector } from "@/audio/vad"
@@ -21,6 +22,7 @@ export class Call {
   ended = false
   lastVoiceAt = 0
   waitingSince = null // when the guest stopped talking, until Aria is heard
+  waitMs = null // how long that was, until the server's timings arrive
 
   constructor(mode, onEvent) {
     this.mode = mode
@@ -79,6 +81,9 @@ export class Call {
       this.waitingSince = null
     } else if (message.type === "transcript_final") {
       this.waitingSince = this.lastVoiceAt
+      this.waitMs = null
+    } else if (message.type === "turn_metrics") {
+      this.saveTurn(message)
     } else if (message.type === "error") {
       this.fail(message.code, message.message)
       return
@@ -98,9 +103,27 @@ export class Call {
     const heardAt = this.player.play(bytes)
     this.onEvent({ type: "sound" })
     if (this.waitingSince) {
-      this.onEvent({ type: "latency", ms: Math.round(heardAt - this.waitingSince) })
+      this.waitMs = Math.round(heardAt - this.waitingSince)
       this.waitingSince = null
+      this.onEvent({ type: "latency", ms: this.waitMs })
     }
+  }
+
+  saveTurn(timings) {
+    if (this.waitMs === null) return
+    saveMetric({
+      platform: "web",
+      mode: this.mode,
+      voice_to_voice_ms: this.waitMs,
+      end_of_turn_ms: timings.end_of_turn_ms,
+      llm_ttft_ms: timings.llm_ttft_ms,
+      tts_ttfb_ms: timings.tts_ttfb_ms,
+      response_ms: timings.response_ms,
+      llm_provider: timings.provider,
+      llm_model: timings.model,
+      fallback_used: timings.fallback_used,
+    })
+    this.waitMs = null
   }
 
   fail(code, message) {

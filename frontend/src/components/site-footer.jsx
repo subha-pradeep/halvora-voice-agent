@@ -32,6 +32,7 @@ export function SiteFooter() {
           <Link to="/guide" className="py-1 underline-offset-4 hover:underline">Local guide</Link>
           <Link to="/faq" className="py-1 underline-offset-4 hover:underline">Questions</Link>
           <Link to="/about" className="py-1 underline-offset-4 hover:underline">About</Link>
+          <Link to="/dashboard" className="py-1 underline-offset-4 hover:underline">How fast Aria answers</Link>
         </nav>
 
         <details className="border-t pt-6 text-sm md:col-span-3">

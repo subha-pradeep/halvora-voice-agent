@@ -167,9 +167,7 @@ class CascadeSession:
     async def play_voice(self) -> None:
         """Passes Aria's voice on to the browser."""
         async for event in self.voice.events():
-            if isinstance(event, Spoken):
-                await self.report_timing()
-            else:
+            if not isinstance(event, Spoken):
                 await self.play(event)
         raise DeepgramError("the voice stopped")
 
@@ -183,6 +181,7 @@ class CascadeSession:
         sound = phrases.get(text, self.profile.voice_sample_rate)
         # A ready-made phrase must not overtake words that are still on their way
         if sound and not self.voice.unspoken:
+            self.timing["ready_made"] = True
             await self.play(sound)
         else:
             await self.voice.speak(text)
@@ -202,6 +201,7 @@ class CascadeSession:
             await self.browser.send_bytes(sound)
         except RuntimeError:
             raise WebSocketDisconnect from None
+        await self.report_timing()
 
     async def answer(self, message: str) -> None:
         chunker = brain.Chunker(self.profile.start_with_clause)
@@ -229,12 +229,14 @@ class CascadeSession:
                             confirmation_code=event.result.get("confirmation_code"),
                         )
                     else:
-                        self.timing["provider"] = event.provider
-                        self.timing["model"] = event.model
-                        self.timing["fallback_used"] = event.fallback_used
+                        finished = event
             await self.say(chunker.rest())
-            if not self.voice.unspoken:
-                await self.report_timing()
+            self.timing |= {
+                "provider": finished.provider,
+                "model": finished.model,
+                "fallback_used": finished.fallback_used,
+            }
+            await self.report_timing()
         except LLMError:
             await self.say(APOLOGY)
         except (DeepgramError, WebSocketDisconnect):
@@ -253,9 +255,9 @@ class CascadeSession:
             return
         self.interruptions += 1
         self.playing_until = 0.0
-        self.timing = {}
         await self.voice.clear()
         await self.tell("clear")
+        self.timing = {}
         if task:
             await stop(task)
             self.answer_task = None
@@ -272,7 +274,9 @@ class CascadeSession:
             self.timing.setdefault(moment, time.monotonic())
 
     async def report_timing(self) -> None:
-        """Sends the timings of a turn, once she has finished it."""
+        """Sends the timings of a turn once they are complete: the answer is
+        written and its first sound is out, whichever comes last.
+        """
         timing = self.timing
         if "provider" not in timing or "first_sound_at" not in timing:
             return
@@ -285,7 +289,10 @@ class CascadeSession:
             "turn_metrics",
             end_of_turn_ms=timing["end_of_turn_ms"],
             llm_ttft_ms=between("heard_at", "first_event_at"),
-            tts_ttfb_ms=between("first_text_at", "first_sound_at"),
+            # A ready-made phrase says nothing about how fast the voice is
+            tts_ttfb_ms=None
+            if timing.get("ready_made")
+            else between("first_text_at", "first_sound_at"),
             response_ms=between("heard_at", "first_sound_at"),
             provider=timing["provider"],
             model=timing["model"],

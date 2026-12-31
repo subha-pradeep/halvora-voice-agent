@@ -54,6 +54,9 @@
   --border: oklch(0.82 0.014 70);
   --input: oklch(0.6 0.015 65);
   --ring: oklch(0.48 0.12 268);
+  /* One colour for each voice mode, easy to tell apart when colour-blind */
+  --chart-standard: #3c54a3;
+  --chart-low: #c17930;
 }
 
 @layer base {

@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app import db
 from app.config import settings
-from app.routers import agent, site
+from app.routers import agent, metrics, site
 from app.security import BodySizeLimitMiddleware
 
 
@@ -34,6 +34,7 @@ app.add_middleware(
 app.include_router(site.router)
 app.include_router(agent.router)
 app.include_router(agent.live_router)
+app.include_router(metrics.router)
 
 
 @app.get("/healthz")

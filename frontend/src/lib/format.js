@@ -29,3 +29,8 @@ export function sentence(items) {
   const [first, ...rest] = items
   return [first, ...rest.map((item) => item[0].toLowerCase() + item.slice(1))].join(", ")
 }
+
+// 1350 -> "1.35 s"
+export function seconds(ms) {
+  return ms == null ? "–" : `${(ms / 1000).toFixed(2)} s`
+}
